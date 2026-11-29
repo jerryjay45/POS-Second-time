@@ -556,7 +556,7 @@ def update_variant_group(group_id: int, **fields) -> list[dict]:
         con.execute(f"UPDATE variant_groups SET {', '.join(sets)} WHERE id = ?", params)
 
         affected = []
-        if "cost" in fields:
+        if "cost" in fields or "selling_price" in fields:
             affected = cascade_variant_group_to_cases(con, group_id)
         con.commit()
         return affected
@@ -569,6 +569,11 @@ def cascade_variant_group_to_cases(con, variant_group_id: int) -> list[dict]:
         return []
     cases = con.execute(
         f"SELECT {_CASE_COLS} FROM products WHERE is_case = 1 AND case_variant_group_id = ?",
+        (variant_group_id,)).fetchall()
+    # a case of ONE member of the group (case_product_id) is priced from the group's values too
+    cases += con.execute(
+        f"""SELECT {_CASE_COLS} FROM products WHERE is_case = 1 AND case_product_id IN
+                (SELECT id FROM products WHERE variant_group_id = ?)""",
         (variant_group_id,)).fetchall()
     affected = []
     for c in cases:
@@ -995,6 +1000,15 @@ def save_product(product_id: int | None, fields: dict, packaging: dict | None = 
             if fields.get("is_case"):
                 raise ValueError("A case can't have a case of its own.")
 
+        # a single that follows a case can't be put in an alias or variant group (one master only)
+        if before and not before["is_case"] and (fields.get("alias_group_id") or fields.get("variant_group_id")):
+            follows = con.execute(
+                "SELECT name FROM products WHERE is_case = 1 AND case_product_id = ? AND case_master = 'case'",
+                (product_id,)).fetchone()
+            if follows:
+                raise ValueError(f"{before['name']} follows the case {follows['name']}, so it can't be put in "
+                                 "an alias or variant group.")
+
         # ── the product itself ──
         if product_id is None:
             product_id = _insert_row(con, fields)
@@ -1160,6 +1174,21 @@ def recalculate_all_cases(case_profit_pct: float = None) -> int:
 #   - is_case, case_product_id set        -> selling decrements the SINGLE's stock
 #   - is_case, case_variant_group_id set  -> selling decrements the GROUP's stock
 
+def _move_single_stock(con, single_id: int, delta: int, reason: str):
+    """Add `delta` (negative = take off) to the stock of the single a case is made of. If that
+    single is a variant-group member its stock is the GROUP's shared stock, so the group moves
+    (and is logged against the group); otherwise it is the single's own stock."""
+    g = con.execute("SELECT variant_group_id FROM products WHERE id = ?", (single_id,)).fetchone()
+    if g and g["variant_group_id"]:
+        expr = "MAX(0, stock + ?)" if delta < 0 else "stock + ?"
+        con.execute(f"UPDATE variant_groups SET stock = {expr} WHERE id = ?", (delta, g["variant_group_id"]))
+        con.execute("INSERT INTO stock_adjustments (variant_group_id, qty_change, reason) VALUES (?, ?, ?)",
+                    (g["variant_group_id"], delta, reason))
+    else:
+        expr = "MAX(0, stock + ?)" if delta < 0 else "stock + ?"
+        con.execute(f"UPDATE products SET stock = {expr} WHERE id = ?", (delta, single_id))
+
+
 def _decrement_stock_on(con, product_id: int, qty: int):
     """Apply one sale line's stock change on an open connection. Does NOT
     commit — the caller decides the transaction boundary."""
@@ -1185,10 +1214,7 @@ def _decrement_stock_on(con, product_id: int, qty: int):
         )
     elif p["is_case"] and p["case_product_id"]:
         units = (p["case_qty"] or 1) * qty
-        con.execute(
-            "UPDATE products SET stock = MAX(0, stock - ?) WHERE id = ?",
-            (units, p["case_product_id"])
-        )
+        _move_single_stock(con, p["case_product_id"], -units, "Sale")
     elif p["variant_group_id"]:
         con.execute(
             "UPDATE variant_groups SET stock = MAX(0, stock - ?) WHERE id = ?",
@@ -1255,10 +1281,7 @@ def _increment_stock_on(con, product_id: int, qty: int):
         )
     elif p["is_case"] and p["case_product_id"]:
         units = (p["case_qty"] or 1) * qty
-        con.execute(
-            "UPDATE products SET stock = stock + ? WHERE id = ?",
-            (units, p["case_product_id"])
-        )
+        _move_single_stock(con, p["case_product_id"], units, "Void/Refund")
     elif p["variant_group_id"]:
         con.execute(
             "UPDATE variant_groups SET stock = stock + ? WHERE id = ?",

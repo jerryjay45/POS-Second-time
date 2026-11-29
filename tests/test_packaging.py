@@ -322,5 +322,51 @@ class Unlink(unittest.TestCase):
             P.save_product(product("S"), {}, {"kind": "unlink"})
 
 
+class VariantGroupMembers(unittest.TestCase):
+    """A product in a variant group: it can be the master of a case (Add Case) but cannot become a
+    case (Add Single), and the group's shared stock and price are what the case uses."""
+
+    def _member(self, stock=100):
+        vg = P.add_variant_group(f"FLAVOURS {_bc()}", 1.00, 1.80, stock)
+        return vg, product("ORANGE", variant_group_id=vg)
+
+    def test_add_single_on_a_variant_member_is_refused(self):
+        _vg, m = self._member()
+        with self.assertRaisesRegex(ValueError, "alias or variant group"):
+            P.save_product(m, {}, add_single_spec())
+
+    def test_add_case_on_a_variant_member_prices_from_the_group(self):
+        vg, m = self._member()
+        case = P.save_product(m, {}, add_case_spec())["created_id"]
+        self.assertEqual((row(case)["cost"], row(case)["selling_price"]), (24.00, 26.40))
+        P.update_variant_group(vg, cost=1.25, selling_price=2.00)
+        self.assertEqual((row(case)["cost"], row(case)["selling_price"]), (30.00, 33.00))
+
+    def test_a_group_price_change_alone_reaches_a_pack_discount_case(self):
+        vg, m = self._member()
+        case = P.save_product(m, {}, add_case_spec(case_price_mode="pack_discount",
+                                                   pack_discount_pct=5.0))["created_id"]
+        P.update_variant_group(vg, selling_price=2.00)
+        self.assertEqual(row(case)["selling_price"], 45.60)          # 2.00 x 24 x 0.95
+
+    def test_selling_and_refunding_a_case_moves_the_groups_stock(self):
+        vg, m = self._member(stock=100)
+        case = P.save_product(m, {}, add_case_spec())["created_id"]
+        P.decrement_stock(case, 2)
+        self.assertEqual(P.get_variant_group_by_id(vg)["stock"], 52)
+        self.assertEqual(row(m)["stock"], 0, "the member has no stock of its own")
+        P.increment_stock(case, 1)
+        self.assertEqual(P.get_variant_group_by_id(vg)["stock"], 76)
+        with P._conn() as con:
+            n = con.execute("SELECT COUNT(*) FROM stock_adjustments WHERE variant_group_id = ?", (vg,)).fetchone()[0]
+        self.assertEqual(n, 2)
+
+    def test_a_single_cut_from_a_case_cannot_be_put_in_a_variant_group(self):
+        vg, _m = self._member()
+        single = row(P.save_product(None, case_fields(), add_single_spec())["created_id"])["id"]
+        with self.assertRaisesRegex(ValueError, "follows the case"):
+            P.save_product(single, dict(variant_group_id=vg))
+
+
 if __name__ == "__main__":
     unittest.main()

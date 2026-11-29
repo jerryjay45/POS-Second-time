@@ -72,6 +72,14 @@ Selling a case takes `case_qty` off the single's stock, whichever side is the ma
 existing product that has stock into a case moves its stock into the single (cases x units) and
 logs both movements in `stock_adjustments`.
 
+## Variant-group members
+- **Add Case** works on a variant-group member: the case is priced from the group's cost and price
+  (not the member's own columns), and follows the group when either changes.
+- **Add Single** is refused for a member (a case can't be in a group). Take it out of the group first.
+- A single cut from a case can't be put in an alias or variant group.
+- Stock: a member has no stock of its own, so selling or refunding a case of a member moves the
+  **group's** shared stock by `case_qty x cases`, logged against the group in `stock_adjustments`.
+
 ## Saving
 `core/db_products.save_product(product_id, fields, packaging)` saves the product and creates or
 changes its pair in one transaction: all or nothing. `packaging` kinds: `add_single` (this product
