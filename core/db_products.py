@@ -134,6 +134,15 @@ CREATE TABLE IF NOT EXISTS products (
     case_product_id        INTEGER REFERENCES products(id)       ON DELETE SET NULL,
     case_variant_group_id  INTEGER REFERENCES variant_groups(id) ON DELETE SET NULL,
 
+    -- How a case is priced and which side of the pair is the master (see core/case_pricing.py).
+    -- These five columns are also created by the Rust app, with the same names and types.
+    case_price_mode        TEXT    DEFAULT NULL,  -- NULL/'markup' | 'pack_discount' | 'manual'
+    pack_discount_pct      REAL    DEFAULT NULL,  -- for 'pack_discount'
+    case_master            TEXT    DEFAULT NULL,  -- NULL/'single': the case follows its single
+                                                  -- 'case': the single (case_product_id) follows this case
+    single_price_mode      TEXT    DEFAULT NULL,  -- when case_master='case': NULL/'follow' | 'manual'
+    single_premium_pct     REAL    DEFAULT NULL,  -- for 'follow': % added to case price / units
+
     created_at        TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
     updated_at        TEXT    NOT NULL DEFAULT (datetime('now', 'localtime')),
 
@@ -250,10 +259,29 @@ def _search_clause(con, search: str) -> tuple[str, list]:
             [like, like, like, like])
 
 
+# Columns added after the first release. Same names and types as the Rust app's own migration
+# (crates/pos-db/src/products.rs), so either app can open a file the other created.
+_PACKAGING_COLUMNS = (
+    ("case_price_mode",    "TEXT DEFAULT NULL"),
+    ("pack_discount_pct",  "REAL DEFAULT NULL"),
+    ("case_master",        "TEXT DEFAULT NULL"),
+    ("single_price_mode",  "TEXT DEFAULT NULL"),
+    ("single_premium_pct", "REAL DEFAULT NULL"),
+)
+
+
+def _ensure_packaging_columns(con):
+    have = {r[1] for r in con.execute("PRAGMA table_info(products)")}
+    for name, ddl in _PACKAGING_COLUMNS:
+        if name not in have:
+            con.execute(f"ALTER TABLE products ADD COLUMN {name} {ddl}")
+
+
 def init_db():
     """Create all tables (idempotent)."""
     with _conn() as con:
         con.executescript(SCHEMA)
+        _ensure_packaging_columns(con)
         con.commit()
         _setup_fts(con)
 
@@ -292,12 +320,14 @@ def delete_group(group_id: int):
 def recalculate_selling_prices(group_id: int = None) -> int:
     """Recalculate selling_price = cost * (1 + profit_margin) for standalone
     products in the given group (or all groups). Skips alias/variant members
-    since their price lives on the group, not the product row."""
+    since their price lives on the group, not the product row, and cases that
+    are derived from their single. A case the shop entered itself
+    (case_master = 'case') is repriced like any product, and its single follows."""
     with _conn() as con:
-        q = """SELECT p.id, p.cost, g.profit_margin
+        q = """SELECT p.id, p.cost, p.is_case, g.profit_margin
                FROM products p JOIN groups g ON g.id = p.group_id
                WHERE p.alias_group_id IS NULL AND p.variant_group_id IS NULL
-                 AND p.is_case = 0"""
+                 AND (p.is_case = 0 OR p.case_master = 'case')"""
         params = []
         if group_id is not None:
             q += " AND p.group_id = ?"
@@ -310,6 +340,11 @@ def recalculate_selling_prices(group_id: int = None) -> int:
                 "UPDATE products SET selling_price = ?, updated_at = datetime('now', 'localtime') WHERE id = ?",
                 (new_price, r["id"])
             )
+            # the price moved: whatever is derived from it moves too
+            if r["is_case"]:
+                _cascade_case_to_single(con, r["id"])
+            else:
+                _cascade_single_in(con, r["id"])
             updated += 1
         con.commit()
         return updated
@@ -412,43 +447,56 @@ def update_alias_group(group_id: int, **fields) -> list[dict]:
         return affected
 
 
+def _case_profit_pct() -> float:
+    from core.db_config import get as cfg_get
+    try:
+        return float(cfg_get("case_profit_pct", "0.10"))
+    except (ValueError, TypeError):
+        return 0.10
+
+
+def _reprice_case(con, case, unit_cost: float, unit_price: float) -> bool:
+    """Re-derive one case's cost and price from its single's cost/price, honouring the case's own
+    price mode (markup / pack_discount / manual). `case` needs id, cost, selling_price, case_qty,
+    case_price_mode, pack_discount_pct, case_master. Returns True if the case was touched.
+    A case whose single follows IT (case_master = 'case') is never derived from the single."""
+    from core.case_pricing import price_case, follows_single
+    if case["case_master"] == "case":
+        return False
+    mode = case["case_price_mode"]
+    if not follows_single(unit_cost, unit_price, mode):
+        return False
+    cost, price = price_case(case["cost"], case["selling_price"], unit_cost, unit_price,
+                             case["case_qty"] or 1, mode, case["pack_discount_pct"],
+                             _case_profit_pct())
+    con.execute(
+        "UPDATE products SET cost = ?, selling_price = ?, updated_at = datetime('now', 'localtime') WHERE id = ?",
+        (cost, price, case["id"]))
+    return True
+
+
+_CASE_COLS = ("id, name, cost, selling_price, case_qty, case_price_mode, pack_discount_pct, case_master")
+
+
 def cascade_alias_group_to_cases(con, alias_group_id: int) -> list[dict]:
-    """After an alias group's cost changes, recompute cost/selling_price for
-    any case product whose case_product_id points at a member of that group.
+    """After an alias group's cost/price changes, recompute every case whose single is a member.
 
     Two-hop cascade: alias_group -> member products -> cases of those members.
     Must be called with cost/selling_price already updated on alias_groups.
     """
-    from core.db_config import get as cfg_get
-    try:
-        case_profit_pct = float(cfg_get("case_profit_pct", "0.10"))
-    except (ValueError, TypeError):
-        case_profit_pct = 0.10
-
-    group = con.execute("SELECT cost FROM alias_groups WHERE id = ?", (alias_group_id,)).fetchone()
-    if not group or group["cost"] <= 0:
+    group = con.execute("SELECT cost, selling_price FROM alias_groups WHERE id = ?",
+                        (alias_group_id,)).fetchone()
+    if not group:
         return []
-
-    members = con.execute(
-        "SELECT id FROM products WHERE alias_group_id = ?", (alias_group_id,)
-    ).fetchall()
-
+    members = con.execute("SELECT id FROM products WHERE alias_group_id = ?", (alias_group_id,)).fetchall()
     affected = []
     for m in members:
         cases = con.execute(
-            "SELECT id, case_qty, name FROM products WHERE is_case = 1 AND case_product_id = ?",
-            (m["id"],)
+            f"SELECT {_CASE_COLS} FROM products WHERE is_case = 1 AND case_product_id = ?", (m["id"],)
         ).fetchall()
         for c in cases:
-            qty = c["case_qty"] or 1
-            case_cost = round(group["cost"] * qty, 4)
-            case_price = round(case_cost * (1 + case_profit_pct), 2)
-            con.execute(
-                """UPDATE products SET cost = ?, selling_price = ?, updated_at = datetime('now', 'localtime')
-                   WHERE id = ?""",
-                (case_cost, case_price, c["id"])
-            )
-            affected.append({"id": c["id"], "name": c["name"]})
+            if _reprice_case(con, c, group["cost"], group["selling_price"]):
+                affected.append({"id": c["id"], "name": c["name"]})
     return affected
 
 
@@ -515,34 +563,17 @@ def update_variant_group(group_id: int, **fields) -> list[dict]:
 
 
 def cascade_variant_group_to_cases(con, variant_group_id: int) -> list[dict]:
-    from core.db_config import get as cfg_get
-    try:
-        case_profit_pct = float(cfg_get("case_profit_pct", "0.10"))
-    except (ValueError, TypeError):
-        case_profit_pct = 0.10
-
-    group = con.execute(
-        "SELECT cost FROM variant_groups WHERE id = ?", (variant_group_id,)
-    ).fetchone()
-    if not group or group["cost"] <= 0:
+    group = con.execute("SELECT cost, selling_price FROM variant_groups WHERE id = ?",
+                        (variant_group_id,)).fetchone()
+    if not group:
         return []
-
     cases = con.execute(
-        "SELECT id, case_qty, name FROM products WHERE is_case = 1 AND case_variant_group_id = ?",
-        (variant_group_id,)
-    ).fetchall()
-
+        f"SELECT {_CASE_COLS} FROM products WHERE is_case = 1 AND case_variant_group_id = ?",
+        (variant_group_id,)).fetchall()
     affected = []
     for c in cases:
-        qty = c["case_qty"] or 1
-        case_cost = round(group["cost"] * qty, 4)
-        case_price = round(case_cost * (1 + case_profit_pct), 2)
-        con.execute(
-            """UPDATE products SET cost = ?, selling_price = ?, updated_at = datetime('now', 'localtime')
-               WHERE id = ?""",
-            (case_cost, case_price, c["id"])
-        )
-        affected.append({"id": c["id"], "name": c["name"]})
+        if _reprice_case(con, c, group["cost"], group["selling_price"]):
+            affected.append({"id": c["id"], "name": c["name"]})
     return affected
 
 
@@ -668,7 +699,10 @@ def add_product(barcode: str, name: str, cost: float, selling_price: float,
                 discount_level1_id: int = None, discount_level2_id: int = None,
                 inline_discount1_qty: int = None, inline_discount1_pct: float = None,
                 inline_discount2_qty: int = None, inline_discount2_pct: float = None,
-                stock: int = 0) -> int:
+                stock: int = 0,
+                case_price_mode: str = None, pack_discount_pct: float = None,
+                case_master: str = None, single_price_mode: str = None,
+                single_premium_pct: float = None) -> int:
     with _conn() as con:
         cur = con.execute(
             """INSERT INTO products
@@ -678,8 +712,9 @@ def add_product(barcode: str, name: str, cost: float, selling_price: float,
                 discount_level1_id, discount_level2_id,
                 inline_discount1_qty, inline_discount1_pct,
                 inline_discount2_qty, inline_discount2_pct,
-                stock)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                stock, case_price_mode, pack_discount_pct, case_master,
+                single_price_mode, single_premium_pct)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (barcode.strip().upper(), name.strip().upper(),
              cost, selling_price, group_id,
              alias_group_id, variant_group_id,
@@ -687,7 +722,8 @@ def add_product(barcode: str, name: str, cost: float, selling_price: float,
              discount_level1_id, discount_level2_id,
              inline_discount1_qty, inline_discount1_pct,
              inline_discount2_qty, inline_discount2_pct,
-             stock)
+             stock, case_price_mode, pack_discount_pct, case_master,
+             single_price_mode, single_premium_pct)
         )
         con.commit()
         return cur.lastrowid
@@ -737,42 +773,333 @@ def count_products(search: str = "", group_id: int = None,
         return con.execute(q, params).fetchone()[0]
 
 
-# ── Cost cascades (single product -> its cases) ─────────────────────────────
+# ── Packaging: a case and its single ───────────────────────────────────────
+#
+# A case and a single are two ordinary products joined by one link, stored on the CASE row:
+#   is_case = 1, case_qty = units, case_product_id = the single
+# plus `case_master` saying which side sets the price (see core/case_pricing.py):
+#   NULL / 'single'  the single is the master: the case is priced from it (markup, pack discount
+#                    or a typed price, by case_price_mode)
+#   'case'           the case is the master: the single's cost is the case cost / units and its
+#                    price follows the case + a premium %, or is typed (single_price_mode)
+# Stock is one pool, kept on the single: selling a case takes `case_qty` off the single's stock
+# (see _decrement_stock_on), whichever side is the master.
 
-def cascade_single_cost_to_cases(single_product_id: int) -> list[dict]:
-    """When a standalone single product's cost changes, update case products
-    linked to it via case_product_id. (Products in an alias/variant group use
-    cascade_alias_group_to_cases / cascade_variant_group_to_cases instead —
-    a group member's own `cost` column isn't authoritative.)"""
-    from core.db_config import get as cfg_get
+def _cascade_case_to_single(con, case_id: int) -> dict | None:
+    """Reprice the single that follows a shop-entered case (case_master = 'case'). No commit."""
+    from core.case_pricing import price_single
+    c = con.execute(
+        """SELECT cost, selling_price, case_qty, case_master, case_product_id,
+                  single_price_mode, single_premium_pct FROM products WHERE id = ? AND is_case = 1""",
+        (case_id,)).fetchone()
+    if not c or c["case_master"] != "case" or not c["case_product_id"] or not c["cost"] or c["cost"] <= 0:
+        return None
+    s = con.execute("SELECT id, name, selling_price FROM products WHERE id = ?", (c["case_product_id"],)).fetchone()
+    if not s:
+        return None
+    cost, price = price_single(c["cost"], c["selling_price"], c["case_qty"] or 1,
+                               c["single_price_mode"], c["single_premium_pct"], s["selling_price"])
+    con.execute("UPDATE products SET cost = ?, selling_price = ?, updated_at = datetime('now', 'localtime') WHERE id = ?",
+                (cost, price, s["id"]))
+    return {"id": s["id"], "name": s["name"]}
+
+
+def cascade_case_to_single(case_id: int) -> dict | None:
+    with _conn() as con:
+        r = _cascade_case_to_single(con, case_id)
+        con.commit()
+        return r
+
+
+def get_pack_info(product_id: int) -> dict:
+    """How a product sits in a case/single pair:
+       role  None                    not part of a pair
+             'case_of_single'        a case that follows its single      (info['single'])
+             'case_master'           a case its single follows           (info['single'])
+             'case_of_variant_group' a case of a variant group
+             'single_master'         a single whose cases follow it      (info['cases'])
+             'single_follower'       a single cut from a case            (info['case'])"""
+    info = {"role": None, "single": None, "case": None, "cases": []}
+    with _conn() as con:
+        p = con.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+        if not p:
+            return info
+        if p["is_case"]:
+            if p["case_variant_group_id"]:
+                info["role"] = "case_of_variant_group"
+            elif p["case_product_id"]:
+                s = con.execute("SELECT id, name, barcode, cost, selling_price, stock FROM products WHERE id = ?",
+                                (p["case_product_id"],)).fetchone()
+                info["single"] = dict(s) if s else None
+                info["role"] = "case_master" if p["case_master"] == "case" else "case_of_single"
+            return info
+        cases = con.execute(
+            """SELECT id, name, barcode, cost, selling_price, case_qty, case_master, case_price_mode,
+                      pack_discount_pct, single_price_mode, single_premium_pct
+               FROM products WHERE is_case = 1 AND case_product_id = ? ORDER BY case_qty, name""",
+            (product_id,)).fetchall()
+        cases = [dict(c) for c in cases]
+        follow = [c for c in cases if c["case_master"] == "case"]
+        if follow:
+            info["role"], info["case"] = "single_follower", follow[0]
+        elif cases:
+            info["role"], info["cases"] = "single_master", cases
+        return info
+
+
+def _check_pair(con, case_id, single_id, master: str):
+    """Refuse a link that would give a family two masters or a loop. `case_id` is None when the
+    case does not exist yet."""
+    s = con.execute("SELECT id, name, is_case, alias_group_id, variant_group_id FROM products WHERE id = ?",
+                    (single_id,)).fetchone()
+    if not s:
+        raise ValueError("The single product no longer exists.")
+    if case_id is not None and case_id == single_id:
+        raise ValueError("A product can't be a case of itself.")
+    if s["is_case"]:
+        raise ValueError(f"{s['name']} is a case itself, so it can't be the single of another case.")
+    others = con.execute(
+        "SELECT id, name, case_master FROM products WHERE is_case = 1 AND case_product_id = ? "
+        "AND (? IS NULL OR id != ?)", (single_id, case_id, case_id)).fetchall()
+    following = [o for o in others if o["case_master"] == "case"]
+    if master == "case":
+        if s["alias_group_id"] or s["variant_group_id"]:
+            raise ValueError(f"{s['name']} is in an alias or variant group. A single that follows a case "
+                             "can't also be in a group.")
+        if following:
+            raise ValueError(f"{s['name']} already follows the case {following[0]['name']}.")
+        if others:
+            raise ValueError(f"{s['name']} already has cases that are priced from it, so it can't also "
+                             "follow a case.")
+    elif following:
+        raise ValueError(f"{s['name']} follows the case {following[0]['name']}, so it can't be the "
+                         "master of another case.")
+
+
+def _friendly(e: Exception, *barcodes) -> Exception:
+    if isinstance(e, sqlite3.IntegrityError) and "barcode" in str(e):
+        return ValueError("That barcode is already used by another product.")
+    return e
+
+
+def _insert_row(con, cols: dict) -> int:
+    names = ", ".join(cols)
+    marks = ", ".join("?" for _ in cols)
     try:
-        case_profit_pct = float(cfg_get("case_profit_pct", "0.10"))
-    except (ValueError, TypeError):
-        case_profit_pct = 0.10
+        cur = con.execute(f"INSERT INTO products ({names}) VALUES ({marks})", list(cols.values()))
+    except sqlite3.IntegrityError as e:
+        raise _friendly(e)
+    return cur.lastrowid
+
+
+def _update_row(con, product_id: int, cols: dict):
+    sets = ", ".join([*(f"{k} = ?" for k in cols), "updated_at = datetime('now', 'localtime')"])
+    try:
+        con.execute(f"UPDATE products SET {sets} WHERE id = ?", [*cols.values(), product_id])
+    except sqlite3.IntegrityError as e:
+        raise _friendly(e)
+
+
+def _effective_unit(con, product_id: int) -> tuple[float, float]:
+    """(cost, selling price) of a product as it is sold: its group's if it is in one."""
+    r = con.execute(
+        """SELECT COALESCE(vg.cost, ag.cost, p.cost) AS cost,
+                  COALESCE(vg.selling_price, ag.selling_price, p.selling_price) AS price
+           FROM products p
+           LEFT JOIN alias_groups ag ON ag.id = p.alias_group_id
+           LEFT JOIN variant_groups vg ON vg.id = p.variant_group_id
+           WHERE p.id = ?""", (product_id,)).fetchone()
+    return (r["cost"], r["price"]) if r else (0.0, 0.0)
+
+
+def save_product(product_id: int | None, fields: dict, packaging: dict | None = None) -> dict:
+    """Add (product_id None) or edit a product, and apply `packaging`, in ONE transaction: either
+    everything is saved or nothing is. `fields` are product columns (barcode, name, cost,
+    selling_price, group_id, ...).
+
+    packaging (optional):
+      {'kind': 'add_single', 'units', 'single_barcode', 'single_name',
+                             'single_price_mode' ('follow'|'manual'), 'single_premium_pct', 'single_price'}
+          this product is, or becomes, a case the shop enters itself; a new single is cut from it.
+          An existing product's stock moves into the single (cases x units).
+      {'kind': 'add_case', 'units', 'case_barcode', 'case_name',
+                           'case_price_mode' ('markup'|'pack_discount'|'manual'), 'pack_discount_pct',
+                           'case_price'}
+          this product is a single; a new case of it is created.
+      {'kind': 'unlink'}   this product, a case, stops being linked; both stay as ordinary products.
+      {'kind': 'pair_edit', 'single_price'}   editing a case that already has its single: when the
+          single's price is 'manual', `single_price` is its new typed price (the cost follows the case).
+    Editing a case that is already linked just takes the new units / price mode in `fields`.
+
+    Returns {'id', 'created_id', 'cases': [...], 'single': {...}|None, 'moved_stock': int} — the
+    products whose price was recalculated, for the confirmation message."""
+    from core import case_pricing as cp
+    packaging = packaging or {}
+    kind = packaging.get("kind")
+    out = {"id": product_id, "created_id": None, "cases": [], "single": None, "moved_stock": 0}
+    fields = dict(fields)
+    for key in ("name", "barcode"):
+        if isinstance(fields.get(key), str):
+            fields[key] = fields[key].strip().upper()
 
     with _conn() as con:
-        single = con.execute(
-            "SELECT cost FROM products WHERE id = ?", (single_product_id,)
-        ).fetchone()
-        if not single or single["cost"] <= 0:
-            return []
+        before = None
+        if product_id is not None:
+            before = con.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+            if not before:
+                raise ValueError("That product no longer exists.")
 
-        cases = con.execute(
-            "SELECT id, case_qty, name FROM products WHERE is_case = 1 AND case_product_id = ?",
-            (single_product_id,)
-        ).fetchall()
+        if kind == "unlink":
+            if not before or not before["is_case"]:
+                raise ValueError("Only a case can be unlinked.")
+            fields.update(is_case=0, case_qty=None, case_product_id=None, case_variant_group_id=None,
+                          case_master=None, case_price_mode=None, pack_discount_pct=None,
+                          single_price_mode=None, single_premium_pct=None)
 
-        affected = []
-        for c in cases:
-            qty = c["case_qty"] or 1
-            case_cost = round(single["cost"] * qty, 4)
-            case_price = round(case_cost * (1 + case_profit_pct), 2)
-            con.execute(
-                """UPDATE products SET cost = ?, selling_price = ?, updated_at = datetime('now', 'localtime')
-                   WHERE id = ?""",
-                (case_cost, case_price, c["id"])
-            )
+        elif kind == "add_single":
+            units = cp.check_units(packaging.get("units"))
+            mode, premium = cp.check_single_mode(packaging.get("single_price_mode"),
+                                                 packaging.get("single_premium_pct"))
+            sbar = (packaging.get("single_barcode") or "").strip().upper()
+            sname = (packaging.get("single_name") or "").strip().upper()
+            if not sbar or not sname:
+                raise ValueError("Enter the single's barcode and name.")
+            if mode == "manual" and not (packaging.get("single_price") or 0) > 0:
+                raise ValueError("Enter the single's price.")
+            if before:
+                if before["is_case"]:
+                    raise ValueError("This product is already a case. Unlink it first to change how it is linked.")
+                has_cases = con.execute("SELECT name FROM products WHERE is_case = 1 AND case_product_id = ?",
+                                        (product_id,)).fetchone()
+                if has_cases:
+                    raise ValueError(f"{before['name']} already has a case ({has_cases['name']}), so it can't "
+                                     "become a case itself.")
+                if before["alias_group_id"] or before["variant_group_id"] or fields.get("alias_group_id") \
+                        or fields.get("variant_group_id"):
+                    raise ValueError("A case can't be in an alias or variant group. Take it out of the group first.")
+            fields.update(is_case=1, case_qty=units, case_master="case", case_price_mode=None,
+                          pack_discount_pct=None, single_price_mode=mode, single_premium_pct=premium,
+                          alias_group_id=None, variant_group_id=None, case_variant_group_id=None)
+
+        elif kind == "add_case":
+            units = cp.check_units(packaging.get("units"))
+            cmode, pdisc = cp.check_case_mode(packaging.get("case_price_mode"), packaging.get("pack_discount_pct"))
+            cbar = (packaging.get("case_barcode") or "").strip().upper()
+            cname = (packaging.get("case_name") or "").strip().upper()
+            if not cbar or not cname:
+                raise ValueError("Enter the case's barcode and name.")
+            if cmode == "manual" and not (packaging.get("case_price") or 0) > 0:
+                raise ValueError("Enter the case's price.")
+            if before and before["is_case"]:
+                raise ValueError("This product is a case, so a case can't be added to it.")
+            if fields.get("is_case"):
+                raise ValueError("A case can't have a case of its own.")
+
+        # ── the product itself ──
+        if product_id is None:
+            product_id = _insert_row(con, fields)
+            out["id"] = product_id
+        else:
+            _update_row(con, product_id, fields)
+        now = con.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+
+        # ── Add single: the case is `now`; cut a single from it ──
+        if kind == "add_single":
+            single_cost, single_price = cp.price_single(now["cost"], now["selling_price"], units, mode,
+                                                        premium, packaging.get("single_price") or 0.0)
+            if mode == "manual":
+                single_price = float(packaging["single_price"])
+            moved = (before["stock"] or 0) * units if before else 0
+            single_id = _insert_row(con, {
+                "barcode": sbar, "name": sname, "cost": single_cost, "selling_price": single_price,
+                "group_id": now["group_id"], "gct_applicable": now["gct_applicable"], "stock": moved,
+            })
+            con.execute("UPDATE products SET case_product_id = ?, stock = 0 WHERE id = ?", (single_id, product_id))
+            if before and (before["stock"] or 0) > 0:
+                out["moved_stock"] = moved
+                con.execute("INSERT INTO stock_adjustments (product_id, qty_change, reason) VALUES (?, ?, ?)",
+                            (product_id, -(before["stock"]), "Converted to a case"))
+                con.execute("INSERT INTO stock_adjustments (product_id, qty_change, reason) VALUES (?, ?, ?)",
+                            (single_id, moved, "Cut from the case"))
+            out["created_id"] = single_id
+
+        # ── Add case: the single is `now`; create its case ──
+        elif kind == "add_case":
+            _check_pair(con, None, product_id, "single")
+            unit_cost_, unit_price_ = _effective_unit(con, product_id)
+            typed = float(packaging.get("case_price") or 0.0)
+            cost, price = cp.price_case(0.0, typed, unit_cost_, unit_price_, units, cmode, pdisc, _case_profit_pct())
+            if cmode == "manual":
+                price = typed
+            out["created_id"] = _insert_row(con, {
+                "barcode": cbar, "name": cname, "cost": cost, "selling_price": price,
+                "group_id": now["group_id"], "gct_applicable": now["gct_applicable"],
+                "is_case": 1, "case_qty": units, "case_product_id": product_id,
+                "case_price_mode": None if cmode == "markup" else cmode, "pack_discount_pct": pdisc,
+            })
+
+        # ── keep everything that follows this product in step ──
+        elif now["is_case"] and now["case_product_id"] and kind != "unlink":
+            _check_pair(con, product_id, now["case_product_id"], "case" if now["case_master"] == "case" else "single")
+            if now["case_master"] == "case":
+                if kind == "pair_edit" and now["single_price_mode"] == "manual":
+                    typed = float(packaging.get("single_price") or 0.0)
+                    if typed <= 0:
+                        raise ValueError("Enter the single's price.")
+                    con.execute("UPDATE products SET selling_price = ?, updated_at = datetime('now', 'localtime') "
+                                "WHERE id = ?", (cp.money(typed), now["case_product_id"]))
+                s = _cascade_case_to_single(con, product_id)
+                out["single"] = s
+            else:
+                unit_cost_, unit_price_ = _effective_unit(con, now["case_product_id"])
+                _reprice_case(con, now, unit_cost_, unit_price_)
+        if (not now["is_case"]) and kind != "add_single":
+            changed = before is None or round(before["cost"], 4) != round(now["cost"], 4) \
+                or round(before["selling_price"], 2) != round(now["selling_price"], 2)
+            if before is not None and changed and not now["alias_group_id"] and not now["variant_group_id"]:
+                out["cases"] = _cascade_single_in(con, product_id)
+
+        con.commit()
+    return out
+
+
+def generate_barcode() -> str:
+    """An in-store barcode no product uses yet: '2' + 11 digits + EAN-13 check digit (the 2xxxxxx
+    range is reserved for in-store use, so it can't clash with a manufacturer's code)."""
+    import random
+    with _conn() as con:
+        while True:
+            body = "2" + "".join(random.choice("0123456789") for _ in range(11))
+            check = (10 - sum(int(d) * (3 if i % 2 else 1) for i, d in enumerate(body)) % 10) % 10
+            code = body + str(check)
+            if not con.execute("SELECT 1 FROM products WHERE barcode = ?", (code,)).fetchone():
+                return code
+
+
+# ── Cost cascades (single product -> its cases) ─────────────────────────────
+
+def _cascade_single_in(con, single_id: int) -> list[dict]:
+    """Reprice the cases of a standalone single, on an open connection (no commit)."""
+    single = con.execute("SELECT cost, selling_price FROM products WHERE id = ?", (single_id,)).fetchone()
+    if not single:
+        return []
+    cases = con.execute(
+        f"SELECT {_CASE_COLS} FROM products WHERE is_case = 1 AND case_product_id = ?", (single_id,)
+    ).fetchall()
+    affected = []
+    for c in cases:
+        if _reprice_case(con, c, single["cost"], single["selling_price"]):
             affected.append({"id": c["id"], "name": c["name"]})
+    return affected
+
+
+def cascade_single_cost_to_cases(single_product_id: int) -> list[dict]:
+    """When a standalone single product's cost or price changes, update the case products linked
+    to it via case_product_id, each by its own price mode. (Products in an alias/variant group use
+    cascade_alias_group_to_cases / cascade_variant_group_to_cases instead — a group member's own
+    `cost` column isn't authoritative.)"""
+    with _conn() as con:
+        affected = _cascade_single_in(con, single_product_id)
         con.commit()
         return affected
 
@@ -780,48 +1107,45 @@ def cascade_single_cost_to_cases(single_product_id: int) -> list[dict]:
 def recalculate_all_cases(case_profit_pct: float = None) -> int:
     """Recalculate cost/selling_price for every case product from its linked
     source (single product via case_product_id, or variant group via
-    case_variant_group_id). Returns count of case products updated.
+    case_variant_group_id), each by its own price mode. Returns count of case
+    products updated.
 
     Skips case products with no link or a zero-cost source — same rule
-    the per-link cascade functions use.
+    the per-link cascade functions use — and cases the shop entered itself
+    (case_master = 'case'): those are the master, their single follows them.
+    A single in an alias/variant group is read at its group's cost and price.
     """
-    if case_profit_pct is None:
-        from core.db_config import get as cfg_get
-        try:
-            case_profit_pct = float(cfg_get("case_profit_pct", "0.10"))
-        except (ValueError, TypeError):
-            case_profit_pct = 0.10
-
     with _conn() as con:
         cases = con.execute(
-            """SELECT id, case_qty, case_product_id, case_variant_group_id
-               FROM products WHERE is_case = 1"""
-        ).fetchall()
-
+            f"""SELECT {_CASE_COLS}, case_product_id, case_variant_group_id
+                FROM products WHERE is_case = 1""").fetchall()
         updated = 0
         for c in cases:
-            qty = c["case_qty"] or 1
-            source_cost = None
-            if c["case_product_id"]:
-                row = con.execute(
-                    "SELECT cost FROM products WHERE id = ?", (c["case_product_id"],)
-                ).fetchone()
-                source_cost = row["cost"] if row else None
-            elif c["case_variant_group_id"]:
-                row = con.execute(
-                    "SELECT cost FROM variant_groups WHERE id = ?", (c["case_variant_group_id"],)
-                ).fetchone()
-                source_cost = row["cost"] if row else None
-
-            if not source_cost or source_cost <= 0:
+            if c["case_master"] == "case":
                 continue
-
-            case_cost = round(source_cost * qty, 4)
-            case_price = round(case_cost * (1 + case_profit_pct), 2)
+            src = None
+            if c["case_product_id"]:
+                src = con.execute(
+                    """SELECT COALESCE(vg.cost, ag.cost, p.cost) AS cost,
+                              COALESCE(vg.selling_price, ag.selling_price, p.selling_price) AS price
+                       FROM products p
+                       LEFT JOIN alias_groups ag ON ag.id = p.alias_group_id
+                       LEFT JOIN variant_groups vg ON vg.id = p.variant_group_id
+                       WHERE p.id = ?""", (c["case_product_id"],)).fetchone()
+            elif c["case_variant_group_id"]:
+                src = con.execute("SELECT cost, selling_price AS price FROM variant_groups WHERE id = ?",
+                                  (c["case_variant_group_id"],)).fetchone()
+            if not src:
+                continue
+            from core.case_pricing import price_case, follows_single
+            if not follows_single(src["cost"], src["price"], c["case_price_mode"]):
+                continue
+            cost, price = price_case(c["cost"], c["selling_price"], src["cost"], src["price"],
+                                     c["case_qty"] or 1, c["case_price_mode"], c["pack_discount_pct"],
+                                     case_profit_pct if case_profit_pct is not None else _case_profit_pct())
             con.execute(
                 "UPDATE products SET cost = ?, selling_price = ?, updated_at = datetime('now', 'localtime') WHERE id = ?",
-                (case_cost, case_price, c["id"])
-            )
+                (cost, price, c["id"]))
             updated += 1
         con.commit()
         return updated
