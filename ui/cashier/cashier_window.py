@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (  # cashier_window
     QSpinBox, QMessageBox, QDialog,
 )
 from PyQt6.QtCore import Qt, QTimer, QDateTime, QSize, QSettings
-from PyQt6.QtGui  import QColor, QKeySequence
+from PyQt6.QtGui  import QColor, QKeySequence, QShortcut
 
 from ui.base_window   import BaseWindow
 from utils.currency   import format_currency
@@ -273,31 +273,25 @@ class CashierWindow(BaseWindow):
         input_lay.addWidget(self.qty_spinbox)
         input_lay.addWidget(self.search_input, stretch=1)
 
-        # Code | Name | Hybrid switch. NoFocus keeps the scanner's keystrokes
-        # going to the search box.
-        mode_box = QHBoxLayout()
-        mode_box.setSpacing(0)
-        self._mode_btns = {}
-        for mode, radius in (("code", "17px 0 0 17px"), ("name", "0"),
-                             ("hybrid", "0 17px 17px 0")):
-            btn = QPushButton(mode.title())
-            btn.setCheckable(True)
-            btn.setFixedSize(70, 34)
-            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            tl, tr, br, bl = (radius.split() * 4)[:4]
-            btn.setStyleSheet(f"""
-                QPushButton{{background:white;color:{DARK_CARD};border:1px solid #888;
-                border-top-left-radius:{tl};border-top-right-radius:{tr};
-                border-bottom-right-radius:{br};border-bottom-left-radius:{bl};
-                font-size:12px;font-weight:600;}}
-                QPushButton:checked{{background:{AMBER};color:{DARK};border-color:{AMBER_DARK};}}
-            """)
-            btn.setToolTip("F9 changes the search type")
-            btn.clicked.connect(lambda _=False, m=mode: self._set_search_mode(m))
-            mode_box.addWidget(btn)
-            self._mode_btns[mode] = btn
-        input_lay.addLayout(mode_box)
+        # One button showing the search type; each press moves to the next.
+        # NoFocus keeps the scanner's keystrokes going to the search box.
+        self._mode_btn = QPushButton()
+        self._mode_btn.setFixedSize(110, 34)
+        self._mode_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._mode_btn.setToolTip("Search type. Press Insert to change it.")
+        # padding:0 so no inherited padding can clip the word.
+        self._mode_btn.setStyleSheet(f"""
+            QPushButton{{background:white;color:{DARK_CARD};
+            border:2px solid {AMBER};border-radius:17px;padding:0;
+            font-size:12px;font-weight:600;}}
+            QPushButton:hover{{background:{AMBER_LIGHTEST};}}
+        """)
+        self._mode_btn.clicked.connect(self._next_search_mode)
+        input_lay.addWidget(self._mode_btn)
+        # A shortcut works whichever box or list has the keyboard.
+        QShortcut(QKeySequence(Qt.Key.Key_Insert), self).activated.connect(
+            self._next_search_mode)
         self._apply_search_mode()
         input_lay.addWidget(checkout_btn)
         lay.addWidget(input_bar)
@@ -652,9 +646,6 @@ class CashierWindow(BaseWindow):
     # ================================================================
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_F9:
-            i = SEARCH_MODES.index(self._search_mode)
-            self._set_search_mode(SEARCH_MODES[(i + 1) % len(SEARCH_MODES)]); return
         fmap = {
             Qt.Key.Key_F1:0, Qt.Key.Key_F2:1, Qt.Key.Key_F3:2, Qt.Key.Key_F4:3,
             Qt.Key.Key_F5:4, Qt.Key.Key_F6:5, Qt.Key.Key_F7:6, Qt.Key.Key_F8:7,
@@ -672,9 +663,12 @@ class CashierWindow(BaseWindow):
         return f"{self._SEARCH_HINTS[self._search_mode]}  ·  ↵ on empty = Checkout"
 
     def _apply_search_mode(self):
-        for mode, btn in self._mode_btns.items():
-            btn.setChecked(mode == self._search_mode)
+        self._mode_btn.setText(self._search_mode.title())
         self.search_input.setPlaceholderText(self._search_hint())
+
+    def _next_search_mode(self):
+        i = SEARCH_MODES.index(self._search_mode)
+        self._set_search_mode(SEARCH_MODES[(i + 1) % len(SEARCH_MODES)])
 
     def _set_search_mode(self, mode: str):
         self._search_mode = mode
