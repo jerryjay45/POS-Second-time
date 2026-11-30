@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (  # cashier_window
     QHeaderView, QAbstractItemView, QListWidget, QListWidgetItem,
     QSpinBox, QMessageBox, QDialog,
 )
-from PyQt6.QtCore import Qt, QTimer, QDateTime, QSize
+from PyQt6.QtCore import Qt, QTimer, QDateTime, QSize, QSettings
 from PyQt6.QtGui  import QColor, QKeySequence
 
 from ui.base_window   import BaseWindow
@@ -28,7 +28,8 @@ from ui.shared.theme  import (
 )
 from core.db_users    import open_session, add_session_sales, get_open_session
 from core.db_config   import get_quick_keys, gct_rate, get_bool
-from core.db_products import get_product_by_barcode, get_products, get_product_by_id
+from core.db_products import (get_product_by_barcode, get_product_by_id,
+                              cashier_search, SEARCH_MODES)
 from core.db_config   import get_quick_keys, gct_rate, get_business
 from PyQt6.QtCore import pyqtSignal
 
@@ -56,6 +57,13 @@ class CashierWindow(BaseWindow):
                        "border-radius:6px;font-size:12px;font-weight:bold;"
                        "padding:5px 8px;margin:2px 0 2px 0;")
 
+    # Search box hint per mode. Enter on an empty box is checkout in every mode.
+    _SEARCH_HINTS = {
+        "code":   "Scan or type a barcode",
+        "name":   "Type a product name",
+        "hybrid": "Scan or search products",
+    }
+
     def __init__(self, user: dict, parent=None):
         super().__init__(parent)
         self.user          = user
@@ -63,6 +71,11 @@ class CashierWindow(BaseWindow):
         self._quick_keys   = self._load_quick_keys()
         self._disc_rules   = self._load_discount_rules()
         self._last_txn_id  = None
+
+        # Remembered on this till only (QSettings is per machine, not in the
+        # shared config database), so one till's choice never flips another's.
+        mode = str(QSettings("POS", "Cashier").value("search_mode", "hybrid"))
+        self._search_mode = mode if mode in SEARCH_MODES else "hybrid"
 
         # Manager-controlled feature flags (read once at login)
         from core.db_config import get_bool, get_int
@@ -237,7 +250,6 @@ class CashierWindow(BaseWindow):
 
         self.search_input = QLineEdit()
         self.search_input.setFixedHeight(34)
-        self.search_input.setPlaceholderText("Scan or search products  ·  ↵ on empty = Checkout")
         self.search_input.setStyleSheet(f"""
             QLineEdit{{background:white;color:{DARK_CARD};
             border:2px solid #888;border-radius:17px;
@@ -260,6 +272,33 @@ class CashierWindow(BaseWindow):
         input_lay.addWidget(qty_lbl)
         input_lay.addWidget(self.qty_spinbox)
         input_lay.addWidget(self.search_input, stretch=1)
+
+        # Code | Name | Hybrid switch. NoFocus keeps the scanner's keystrokes
+        # going to the search box.
+        mode_box = QHBoxLayout()
+        mode_box.setSpacing(0)
+        self._mode_btns = {}
+        for mode, radius in (("code", "17px 0 0 17px"), ("name", "0"),
+                             ("hybrid", "0 17px 17px 0")):
+            btn = QPushButton(mode.title())
+            btn.setCheckable(True)
+            btn.setFixedSize(70, 34)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            tl, tr, br, bl = (radius.split() * 4)[:4]
+            btn.setStyleSheet(f"""
+                QPushButton{{background:white;color:{DARK_CARD};border:1px solid #888;
+                border-top-left-radius:{tl};border-top-right-radius:{tr};
+                border-bottom-right-radius:{br};border-bottom-left-radius:{bl};
+                font-size:12px;font-weight:600;}}
+                QPushButton:checked{{background:{AMBER};color:{DARK};border-color:{AMBER_DARK};}}
+            """)
+            btn.setToolTip("F9 changes the search type")
+            btn.clicked.connect(lambda _=False, m=mode: self._set_search_mode(m))
+            mode_box.addWidget(btn)
+            self._mode_btns[mode] = btn
+        input_lay.addLayout(mode_box)
+        self._apply_search_mode()
         input_lay.addWidget(checkout_btn)
         lay.addWidget(input_bar)
 
@@ -613,6 +652,9 @@ class CashierWindow(BaseWindow):
     # ================================================================
 
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_F9:
+            i = SEARCH_MODES.index(self._search_mode)
+            self._set_search_mode(SEARCH_MODES[(i + 1) % len(SEARCH_MODES)]); return
         fmap = {
             Qt.Key.Key_F1:0, Qt.Key.Key_F2:1, Qt.Key.Key_F3:2, Qt.Key.Key_F4:3,
             Qt.Key.Key_F5:4, Qt.Key.Key_F6:5, Qt.Key.Key_F7:6, Qt.Key.Key_F8:7,
@@ -625,6 +667,23 @@ class CashierWindow(BaseWindow):
     # ================================================================
     # SEARCH
     # ================================================================
+
+    def _search_hint(self) -> str:
+        return f"{self._SEARCH_HINTS[self._search_mode]}  ·  ↵ on empty = Checkout"
+
+    def _apply_search_mode(self):
+        for mode, btn in self._mode_btns.items():
+            btn.setChecked(mode == self._search_mode)
+        self.search_input.setPlaceholderText(self._search_hint())
+
+    def _set_search_mode(self, mode: str):
+        self._search_mode = mode
+        QSettings("POS", "Cashier").setValue("search_mode", mode)
+        self._apply_search_mode()
+        # Results from the previous mode no longer apply; typed text stays.
+        self.results_list.setVisible(False)
+        self.match_lbl.setVisible(False)
+        self.search_input.setFocus()
 
     def _search_key_press(self, event):
         if event.key() == Qt.Key.Key_Up:
@@ -665,16 +724,15 @@ class CashierWindow(BaseWindow):
         if not text:
             self._handle_checkout(); return
 
-        # Try exact barcode
-        p = get_product_by_barcode(text)
+        # What counts as a match depends on the Code / Name / Hybrid switch.
+        # Ask for one more row than we show so we can tell the cashier when
+        # there are more matches than fit ("31+").
+        p, results = cashier_search(text, self._search_mode,
+                                    limit=self._SEARCH_LIMIT + 1)
         if p:
             self._add_to_cart(p, qty)
             self._clear_search(); return
 
-        # Full-text search. Ask for one more row than we show so we can tell
-        # the cashier when there are more matches than fit ("31+").
-        results = get_products(search=text, limit=self._SEARCH_LIMIT + 1,
-                               relevance=True)
         overflow = len(results) > self._SEARCH_LIMIT
         results  = results[:self._SEARCH_LIMIT]
         if len(results) == 1:
@@ -698,7 +756,7 @@ class CashierWindow(BaseWindow):
         from PyQt6.QtCore import QTimer
         def _restore():
             self.search_input.setStyleSheet(original)
-            self.search_input.setPlaceholderText("Scan or search products  ·  ↵ on empty = Checkout")
+            self.search_input.setPlaceholderText(self._search_hint())
         QTimer.singleShot(1200, _restore)
 
     def _show_results(self, results, overflow: bool = False):

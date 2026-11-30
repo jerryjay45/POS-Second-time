@@ -234,14 +234,16 @@ def _like_literal(text: str) -> str:
     return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-def _search_clause(con, search: str) -> tuple[str, list]:
+def _search_clause(con, search: str, names_only: bool = False) -> tuple[str, list]:
     """SQL fragment (starting with ' AND ') + params matching `search` against
     barcode, product name, alias-group name and variant-group name as a
-    case-insensitive literal substring."""
+    case-insensitive literal substring. names_only drops the barcode."""
     text = search.lower()
     like = _like_literal(text)
     if len(text) >= 3 and _fts_available(con):
         phrase = '"' + text.replace('"', '""') + '"'
+        if names_only:
+            phrase = "name : " + phrase     # FTS5 column filter
         return ("""
             AND p.id IN (
                 SELECT rowid FROM products_fts WHERE products_fts MATCH ?
@@ -253,6 +255,10 @@ def _search_clause(con, search: str) -> tuple[str, list]:
                     (SELECT id FROM variant_groups WHERE LOWER(name) LIKE ? ESCAPE '\\')
             )""", [phrase, like, like])
     # Short queries (trigram needs 3+ chars) or no FTS: LIKE scan.
+    if names_only:
+        return ("""
+            AND (LOWER(p.name) LIKE ? ESCAPE '\\' OR LOWER(ag.name) LIKE ? ESCAPE '\\'
+                 OR LOWER(vg.name) LIKE ? ESCAPE '\\')""", [like, like, like])
     return ("""
             AND (LOWER(p.barcode) LIKE ? ESCAPE '\\' OR LOWER(p.name) LIKE ? ESCAPE '\\'
                  OR LOWER(ag.name)   LIKE ? ESCAPE '\\' OR LOWER(vg.name) LIKE ? ESCAPE '\\')""",
@@ -654,18 +660,21 @@ _PRODUCT_SELECT = """
 def get_products(search: str = "", group_id: int = None,
                  limit: int = 100, offset: int = 0,
                  exclude_cases: bool = False,
-                 relevance: bool = False) -> list[dict]:
+                 relevance: bool = False,
+                 names_only: bool = False) -> list[dict]:
     """relevance=True (only meaningful with `search`): products whose NAME
     STARTS WITH the search text come first, then the rest; each group is
     alphabetical. Default False keeps plain alphabetical order, so only
-    callers that opt in (the cashier search) see different ordering."""
+    callers that opt in (the cashier search) see different ordering.
+
+    names_only=True leaves barcodes out of the match (the cashier's Name mode)."""
     q = _PRODUCT_SELECT + " WHERE 1=1"
     params: list = []
     if exclude_cases:
         q += " AND p.is_case = 0"
     with _conn() as con:
         if search:
-            frag, sp = _search_clause(con, search)
+            frag, sp = _search_clause(con, search, names_only)
             q += frag
             params += sp
         if group_id is not None:
@@ -685,6 +694,26 @@ def get_product_by_id(product_id: int) -> dict | None:
     with _conn() as con:
         row = con.execute(_PRODUCT_SELECT + " WHERE p.id = ?", (product_id,)).fetchone()
         return dict(row) if row else None
+
+
+# ── Cashier search modes ─────────────────────────────────────────────────────
+SEARCH_MODES = ("code", "name", "hybrid")
+
+
+def cashier_search(text: str, mode: str = "hybrid",
+                   limit: int = 31) -> tuple[dict | None, list[dict]]:
+    """(exact, matches) for what the cashier typed or scanned.
+
+    code   — exact barcode only; never falls back to a name search.
+    name   — product and group names only; the text is never read as a barcode.
+    hybrid — exact barcode wins, otherwise search barcodes and names.
+    """
+    if mode != "name":
+        exact = get_product_by_barcode(text)
+        if exact or mode == "code":
+            return exact, []
+    return None, get_products(search=text, limit=limit, relevance=True,
+                              names_only=(mode == "name"))
 
 
 def get_product_by_barcode(barcode: str) -> dict | None:

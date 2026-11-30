@@ -1,0 +1,55 @@
+"""
+The cashier's Code / Name / Hybrid search. Needs no screen and no PyQt6.
+
+Run from the project folder:   python -m unittest tests.test_cashier_search -v
+"""
+import os
+import sys
+import tempfile
+import unittest
+
+_TMP = tempfile.mkdtemp(prefix="pos_search_")
+os.environ["MERCHANTPOS_HOME"] = _TMP
+os.makedirs(os.path.join(_TMP, "data"), exist_ok=True)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core import init_all_databases                            # noqa: E402
+init_all_databases()
+from core import db_products as P                              # noqa: E402
+
+
+class CashierSearchTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        if not P.get_product_by_barcode("750100"):
+            P.add_product("750100", "COLA 330ML", 1.0, 2.0)
+            P.add_product("750101", "COLA 2L", 2.0, 4.0)
+            P.add_product("AB1", "SOAP 750100 PACK", 1.0, 2.0)
+
+    def search(self, text, mode):
+        exact, found = P.cashier_search(text, mode)
+        return (exact["barcode"] if exact else None), sorted(p["barcode"] for p in found)
+
+    def test_exact_barcode(self):
+        self.assertEqual(self.search("750100", "code"), ("750100", []))
+        self.assertEqual(self.search("750100", "hybrid"), ("750100", []))
+
+    def test_code_never_searches(self):
+        self.assertEqual(self.search("cola", "code"), (None, []))
+        self.assertEqual(self.search("7501", "code"), (None, []))
+
+    def test_name_never_reads_a_barcode(self):
+        # long (FTS) and short (LIKE) terms
+        self.assertEqual(self.search("750100", "name"), (None, ["AB1"]))
+        self.assertEqual(self.search("75", "name"), (None, ["AB1"]))
+        self.assertEqual(self.search("cola", "name"), (None, ["750100", "750101"]))
+        self.assertEqual(self.search("co", "name"), (None, ["750100", "750101"]))
+
+    def test_hybrid_searches_barcodes_and_names(self):
+        self.assertEqual(self.search("7501", "hybrid"), (None, ["750100", "750101", "AB1"]))
+        self.assertEqual(self.search("cola", "hybrid"), (None, ["750100", "750101"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
