@@ -20,6 +20,7 @@ from ui.shared.theme import (
     GREEN, GREEN_LIGHT, GREEN_BORDER,
     symbol_font,
 )
+from core.db_products import line_name
 from core.db_checkout import save_receipt
 from core.db_users    import add_session_sales
 from core.db_config   import gct_rate, checkout_quick_amounts
@@ -427,7 +428,7 @@ class CheckoutDialog(QDialog):
                 items.append({
                     "product_id":      ci.get("id"),
                     "barcode":         ci.get("barcode", ""),
-                    "product_name":    ci["name"],
+                    "product_name":    line_name(ci),
                     "quantity":        ci["qty"],
                     "unit_price":      ci["price"],
                     "discount_amount": ci.get("discount_applied", 0.0) * ci["qty"],

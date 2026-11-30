@@ -24,6 +24,7 @@ from ui.shared.theme import (
     WARM_WHITE, WHITE, BORDER, BORDER_LIGHT, MUTED, LABEL_TEXT,
     RED, RED_LIGHT, GREEN,
 )
+from core.db_products import describe_packs, stock_words
 from core.db_products import get_product_by_barcode, get_products
 
 # AMBER (#EF9F27) as text directly on white measured ~2.2:1 — same failure
@@ -271,8 +272,8 @@ class PriceCheckDialog(QDialog):
             self.result_gct.setText("No GCT applicable")
 
         # Stock info
-        stock = product.get("effective_stock", 0)
-        self.result_stock.setText(f"Stock: {stock} unit{'s' if stock != 1 else ''}")
+        describe_packs([product])      # a linked case shows the shared stock
+        self.result_stock.setText(f"Stock: {stock_words(product)}")
 
         # Cost/margin if available
         cost = product.get("effective_cost", 0)

@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QComboBox, QCheckBox, QFrame, QWidget, QMessageBox,
     QScrollArea, QSpinBox, QDoubleSpinBox,
 )
-from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtCore import Qt, QSize, QTimer
 from PyQt6.QtGui import QColor, QDoubleValidator, QPainter, QPen, QIcon, QPixmap
 
 from ui.shared.theme import (
@@ -35,10 +35,14 @@ from core.db_products import (
     get_groups, get_variant_groups, get_variant_group_by_id, add_variant_group,
     update_alias_group, update_variant_group, adjust_variant_group_stock,
     get_discount_levels, cascade_single_cost_to_cases, adjust_stock,
+    save_product, get_pack_info,
 )
+from core import case_pricing as cp
+from ui.supervisor.packaging_panels import AddSinglePanel, AddCasePanel, CasePriceRule, JoinGroupDialog
 from core.db_config import get as cfg_get
 from config import DB_PRODUCTS
 from ui.shared.checkbox import make_checkbox
+from ui.shared.icons import chevron_png
 
 # AMBER_DARK (#BA7517) as text measured ~3.7:1 against white — under the
 # 4.5:1 WCAG floor for small text. Scoped locally rather than changing
@@ -100,6 +104,7 @@ class ProductDialog(QDialog):
         flay.setContentsMargins(20, 16, 20, 8); flay.setSpacing(8)
         self._build_form(flay)
         scroll.setWidget(fw)
+        self._scroll = scroll
         lay.addWidget(scroll, stretch=1)
 
         # Footer
@@ -152,6 +157,30 @@ class ProductDialog(QDialog):
             l.setStyleSheet(f"color:{MUTED};font-size:10px;font-weight:700;letter-spacing:1px;")
             return l
 
+        # ── Type: Regular item | Case (and, for a case, what it is made of) ──
+        lay.addWidget(_section("Type"))
+        type_row = QHBoxLayout(); type_row.setSpacing(8)
+        self.type_regular = self._type_button("Regular item")
+        self.type_case = self._type_button("Case")
+        self.type_regular.setToolTip("An ordinary product: a single item, or an item that has cases")
+        self.type_case.setToolTip("A case (pack) made of singles")
+        self.type_regular.clicked.connect(lambda: self._on_type_clicked("regular"))
+        self.type_case.clicked.connect(lambda: self._on_type_clicked("case"))
+        self.made_of_lbl = self._flabel("Made of")
+        self.made_of = QComboBox(); self.made_of.setFixedHeight(34); self.made_of.setStyleSheet(self._combo_style())
+        self.made_of.addItem("A new single (this case is the master)", "single_new")
+        self.made_of.addItem("An existing single", "single_existing")
+        self.made_of.addItem("A variant group (a mixed case)", "group")
+        self.made_of.activated.connect(lambda _: self._on_made_of_changed())
+        type_row.addWidget(self.type_regular); type_row.addWidget(self.type_case)
+        type_row.addSpacing(12); type_row.addWidget(self.made_of_lbl); type_row.addWidget(self.made_of)
+        self.made_of.setMinimumWidth(330)
+        type_row.addStretch(1)
+        lay.addLayout(type_row)
+        self.type_regular.setChecked(True)
+        self.made_of_lbl.setVisible(False); self.made_of.setVisible(False)
+        lay.addSpacing(4)
+
         # ── Top split: Identity+Pricing (left) | Discounts+Flags (right) ─
         top_row = QHBoxLayout(); top_row.setSpacing(24)
         left_col  = QVBoxLayout(); left_col.setSpacing(8)
@@ -192,7 +221,8 @@ class ProductDialog(QDialog):
         self.f_group.currentIndexChanged.connect(self._calc_selling_price)
         self._populate_groups(); left_col.addWidget(self.f_group)
 
-        grp_row = QHBoxLayout(); grp_row.setSpacing(8)
+        self.group_box = QWidget(); self.group_box.setStyleSheet("background:transparent;")
+        grp_row = QHBoxLayout(self.group_box); grp_row.setSpacing(8); grp_row.setContentsMargins(0, 0, 0, 0)
         alias_col   = QVBoxLayout(); alias_col.setSpacing(4)
         variant_col = QVBoxLayout(); variant_col.setSpacing(4)
         alias_col.addWidget(self._flabel("Alias Group"))
@@ -203,7 +233,7 @@ class ProductDialog(QDialog):
         self.f_variant_group = SearchableGroupCombo("variant")
         variant_col.addWidget(self.f_variant_group)
         grp_row.addLayout(alias_col); grp_row.addLayout(variant_col)
-        left_col.addLayout(grp_row)
+        left_col.addWidget(self.group_box)
         left_col.addStretch()
 
         # ── Section 3: Discounts (right column) ───────────────────────
@@ -242,10 +272,31 @@ class ProductDialog(QDialog):
         right_col.addWidget(_section("Flags"))
         flags_row = QHBoxLayout(); flags_row.setSpacing(16)
         self.t_gct  = self._toggle("GCT Applicable", True)
-        self.t_case = self._toggle("Case Item")
-        self.t_case.stateChanged.connect(self._on_case_toggled)
-        flags_row.addWidget(self.t_gct); flags_row.addWidget(self.t_case); flags_row.addStretch()
+        flags_row.addWidget(self.t_gct); flags_row.addStretch()
         right_col.addLayout(flags_row)
+        # t_case ("made of an existing single / a variant group") and t_add_single ("made of a new
+        # single") are the dialog's internal state: the Type bar and "Made of" drive them and they
+        # are not shown. t_add_case is the one visible option, for a regular item.
+        self.t_case = self._toggle("Case Item")
+        self.t_add_single = self._toggle("Add Single")
+        self.t_add_case = self._toggle("Also add a case of this item")
+        self.t_add_case.setToolTip("Create a case made of this item (or, if it is in a variant group, "
+                                   "of the whole group) when you save")
+        pack_row = QHBoxLayout(); pack_row.setSpacing(16)
+        pack_row.addWidget(self.t_add_case); pack_row.addStretch()
+        right_col.addLayout(pack_row)
+        self.pack_note = QLabel(""); self.pack_note.setWordWrap(True)
+        self.pack_note.setStyleSheet(f"color:{AMBER_TEXT_ON_LIGHT};font-size:11px;font-weight:600;")
+        self.pack_note.setVisible(False)
+        right_col.addWidget(self.pack_note)
+        # Case Item / Add Single / Add Case are three ways of describing a pair: pick at most one.
+        self.f_variant_group.selectionChanged.connect(lambda *_: self._refresh_pkg_preview())
+        self.t_case.stateChanged.connect(lambda st: self._on_pkg_changed("case", st))
+        self.t_add_single.stateChanged.connect(lambda st: self._on_pkg_changed("single", st))
+        self.t_add_case.stateChanged.connect(lambda st: self._on_pkg_changed("addcase", st))
+        self._follower = False          # editing a single that is cut from a case
+        self._pair_role = None
+        self._pair_case_product_id = None
         right_col.addStretch()
 
         top_row.addLayout(left_col, stretch=1)
@@ -257,7 +308,8 @@ class ProductDialog(QDialog):
         self.case_box.setStyleSheet(f"background:{AMBER_LIGHTEST};border:1px solid {AMBER};border-radius:6px;")
         cb_lay = QVBoxLayout(self.case_box); cb_lay.setContentsMargins(10,10,10,10); cb_lay.setSpacing(6)
 
-        cb_lay.addWidget(self._flabel("Case Mode"))
+        self.case_mode_lbl = self._flabel("Case Mode"); self.case_mode_lbl.setVisible(False)
+        cb_lay.addWidget(self.case_mode_lbl)
         mode_row = QHBoxLayout(); mode_row.setSpacing(16)
         # Styled as checkboxes (matching the rest of the app's checkbox
         # look — a real checkmark glyph, not just a flat color fill) but
@@ -268,6 +320,7 @@ class ProductDialog(QDialog):
         self.case_mode_variant = make_checkbox("Linked to a variant group", checked=False)
         for cb in (self.case_mode_linked, self.case_mode_variant):
             mode_row.addWidget(cb)
+            cb.setVisible(False)      # the Type bar's "Made of" picks the mode
         mode_row.addStretch()
         cb_lay.addLayout(mode_row)
         self.case_mode_linked.clicked.connect(lambda: self._select_case_mode(True))
@@ -295,6 +348,10 @@ class ProductDialog(QDialog):
         self.f_case_qty.setStyleSheet(self._input_style())
         self.f_case_qty.valueChanged.connect(self._on_case_parent_changed)
         m1_left.addWidget(self.f_case_qty)
+        m1_left.addWidget(self._flabel("Case Price"))
+        self.case_rule = CasePriceRule()
+        self.case_rule.changed.connect(self._on_case_parent_changed)
+        m1_left.addWidget(self.case_rule)
         m1_left.addStretch()
 
         m1_right.addWidget(self._flabel("Restock via Case"))
@@ -349,7 +406,7 @@ class ProductDialog(QDialog):
         m2_left.addWidget(self._flabel("Variant Group"))
         m2_grp_row = QHBoxLayout(); m2_grp_row.setSpacing(6)
         self.f_case_variant_group_combo = QComboBox()
-        self.f_case_variant_group_combo.setStyleSheet(self._input_style())
+        self.f_case_variant_group_combo.setStyleSheet(self._combo_style())
         self.f_case_variant_group_combo.setMinimumHeight(32)
         self.f_case_variant_group_combo.currentIndexChanged.connect(self._on_case_variant_group_changed)
         m2_grp_row.addWidget(self.f_case_variant_group_combo, stretch=1)
@@ -373,6 +430,17 @@ class ProductDialog(QDialog):
         self.f_case_qty2.setStyleSheet(self._input_style())
         self.f_case_qty2.valueChanged.connect(self._on_case_variant_group_changed)
         m2_left.addWidget(self.f_case_qty2)
+        m2_left.addWidget(self._flabel("Case Price"))
+        self.case_rule2 = CasePriceRule()
+        self.case_rule2.changed.connect(self._on_case_variant_group_changed)
+        m2_left.addWidget(self.case_rule2)
+        m2_left.addWidget(self._flabel("Discount"))
+        self.f_case_disc_src = QComboBox(); self.f_case_disc_src.setMinimumHeight(32)
+        self.f_case_disc_src.setStyleSheet(self._combo_style())
+        self.f_case_disc_src.addItem("Custom discount (set in Discounts)", "custom")
+        self.f_case_disc_src.addItem("Use the group's discount (follows the group)", "group")
+        self.f_case_disc_src.currentIndexChanged.connect(self._apply_case_discount_state)
+        m2_left.addWidget(self.f_case_disc_src)
         m2_left.addStretch()
 
         m2_right.addWidget(self._flabel("Restock Variant Group Stock"))
@@ -416,6 +484,13 @@ class ProductDialog(QDialog):
         cb_lay.addWidget(self.case_mode2_frame)
 
         lay.addWidget(self.case_box)
+
+        # ── Add Single / Add Case panels (ui/supervisor/packaging_panels.py) ──
+        self.single_panel = AddSinglePanel(); self.single_panel.setVisible(False)
+        self.addcase_panel = AddCasePanel();  self.addcase_panel.setVisible(False)
+        self.single_panel.unlink_btn.clicked.connect(self._unlink)
+        lay.addWidget(self.single_panel)
+        lay.addWidget(self.addcase_panel)
 
         # ── Section 5: Stock (edit only) ──────────────────────────────
         lay.addSpacing(4)
@@ -499,6 +574,7 @@ class ProductDialog(QDialog):
         self.case_grp_info_lbl.setText("")
         self.f_group.setEnabled(True)
         self.f_group.setToolTip("")
+        self._reset_packaging()
         self.f_barcode[1].setFocus()
 
     def _prefill(self, pid: int):
@@ -513,19 +589,23 @@ class ProductDialog(QDialog):
         self.f_cost[1].setText(str(p["effective_cost"]))
         self.f_price.setText(f"{format_currency(p['effective_selling_price'])}")
         self.t_gct.setChecked(bool(p["gct_applicable"]))
-        self.t_case.setChecked(bool(p["is_case"]))
-        if p["is_case"]:
+        self.t_case.setChecked(bool(p["is_case"]) and p.get("case_master") != "case")
+        if p["is_case"] and p.get("case_master") != "case":
             is_variant_mode = bool(p.get("case_variant_group_id"))
-            self.case_mode_linked.setChecked(not is_variant_mode)
-            self.case_mode_variant.setChecked(is_variant_mode)
+            self._select_case_mode(not is_variant_mode)   # also shows the matching panel
             if is_variant_mode:
                 self.f_case_qty2.setValue(p.get("case_qty") or 1)
+                self.case_rule2.set_values(p.get("case_price_mode"), p.get("pack_discount_pct"), p.get("selling_price"))
+                self.f_case_disc_src.blockSignals(True)
+                self.f_case_disc_src.setCurrentIndex(1 if p.get("discount_follows_group") else 0)
+                self.f_case_disc_src.blockSignals(False)
                 self._populate_case_variant_group_combo(select_id=p.get("case_variant_group_id"))
                 self.f_group.setEnabled(True)
                 self.f_group.setToolTip("")
             else:
                 if p.get("case_qty"):
                     self.f_case_qty.setValue(p["case_qty"])
+                self.case_rule.set_values(p.get("case_price_mode"), p.get("pack_discount_pct"), p.get("selling_price"))
                 self._populate_case_parents(select_id=p.get("case_product_id"))
                 if p.get("case_product_id"):
                     self.f_group.setEnabled(False)
@@ -579,6 +659,49 @@ class ProductDialog(QDialog):
         self.stock_qty.setValue(1)
         self.stock_reason.setCurrentIndex(0)
         self.stock_section.setVisible(not p["is_case"])
+        if self._case_is_variant_mode():
+            # setting the Product Group above redraws the price from cost x its margin: put the case's own back
+            self._on_case_variant_group_changed()
+        self._apply_case_discount_state()
+        self._apply_pack_role(p)
+        self._sync_type_ui()
+
+    def _apply_pack_role(self, p: dict):
+        """Show how this product sits in a case/single pair, and lock what must not be edited here."""
+        info = get_pack_info(p["id"])
+        role = info["role"]
+        self._pair_role = role
+        self._pair_case_product_id = p.get("case_product_id")
+        if role == "case_master":
+            self.t_add_single.setChecked(True)
+            self.single_panel.load(p, info["single"])
+            self.single_panel.update_preview(p["cost"], p["selling_price"])
+            self.pack_note.setText("This case is the master: its single follows it.")
+            self.pack_note.setVisible(True)
+            for cb in (self.t_case, self.t_add_single, self.t_add_case):
+                cb.setEnabled(False)
+            self.f_alias_group.setEnabled(False); self.f_variant_group.setEnabled(False)
+        elif role == "single_master":
+            cases = "; ".join(f"{c['name']} ×{c['case_qty']}" for c in info["cases"])
+            self.pack_note.setText(f"Cases of this single: {cases}. Their prices follow it.")
+            self.pack_note.setVisible(True)
+            self.addcase_panel.show_existing(info["cases"])
+            self.t_add_single.setEnabled(False); self.t_case.setEnabled(False)
+            self.t_add_single.setToolTip("This single already has cases, so it can't become a case itself")
+        elif role == "single_follower":
+            c = info["case"]
+            how = ("its own price" if c["single_price_mode"] == "manual" else
+                   f"the case price ÷ {c['case_qty']}" + (f" + {c['single_premium_pct']:g}%" if c["single_premium_pct"] else ""))
+            self.pack_note.setText(f"Single of {c['name']} (×{c['case_qty']}). Cost follows the case; price is {how}. "
+                                   "Change it on the case. Pick an alias or variant group below to hand control "
+                                   "to the group instead.")
+            self.pack_note.setVisible(True)
+            self._follower = True
+            self.f_cost[1].setEnabled(False)
+            for cb in (self.t_case, self.t_add_single, self.t_add_case):
+                cb.setEnabled(False)
+        elif role == "case_of_single":
+            self.t_add_single.setEnabled(False); self.t_add_case.setEnabled(False)
 
     def _save(self):
         barcode = self.f_barcode[1].text().strip()
@@ -591,6 +714,7 @@ class ProductDialog(QDialog):
         alias_group_id   = self.f_alias_group.selected_id()
         variant_group_id = self.f_variant_group.selected_id()
 
+        # Case Item = this product is a case of a single (or variant group) that already exists.
         is_case             = self.t_case.isChecked()
         is_variant_mode     = is_case and self.case_mode_variant.isChecked()
         case_variant_group_id = self.f_case_variant_group_combo.currentData() if is_variant_mode else None
@@ -599,29 +723,54 @@ class ProductDialog(QDialog):
             case_qty = self.f_case_qty2.value() if is_variant_mode else self.f_case_qty.value()
         else:
             case_qty = None
+        case_price_mode = pack_discount_pct = None
 
-        try:
-            case_profit_pct = float(cfg_get("case_profit_pct", "0.10"))
-        except (ValueError, TypeError):
-            case_profit_pct = 0.10
+        case_profit_pct = self._case_profit()
 
         if is_case and case_product_id:
             parent = get_product_by_id(case_product_id)
-            if parent and parent["cost"] > 0:
-                cost = round(parent["cost"] * (case_qty or 1), 4)
+            v = self.case_rule.values()
+            try:
+                mode, pct = cp.check_case_mode(v["case_price_mode"], v["pack_discount_pct"])
+            except ValueError as e:
+                QMessageBox.warning(self, "Case Price", str(e)); return
+            if mode == "manual" and v["case_price"] <= 0:
+                QMessageBox.warning(self, "Case Price", "Enter the case's price."); return
+            u_cost  = parent["effective_cost"] if parent else 0.0
+            u_price = parent["effective_selling_price"] if parent else 0.0
+            if cp.follows_single(u_cost, u_price, mode):
+                cost, selling_price = cp.price_case(cost, self._get_selling_price(cost, group_id), u_cost,
+                                                    u_price, case_qty or 1, mode, pct, case_profit_pct)
                 self.f_cost[1].setText(str(cost))
-            selling_price = round(cost * (1 + case_profit_pct), 2)
+            else:
+                selling_price = self._get_selling_price(cost, group_id)
+            if mode == "manual":
+                selling_price = v["case_price"]
+            case_price_mode = None if mode == "markup" else mode
+            pack_discount_pct = pct
         elif is_variant_mode and case_variant_group_id:
             g = get_variant_group_by_id(case_variant_group_id)
-            if g and g["cost"] > 0:
-                cost = round(g["cost"] * (case_qty or 1), 4)
-                self.f_cost[1].setText(str(cost))
-            selling_price = round(cost * (1 + case_profit_pct), 2)
+            v = self.case_rule2.values()
+            try:
+                mode, pct = cp.check_case_mode(v["case_price_mode"], v["pack_discount_pct"])
+            except ValueError as e:
+                QMessageBox.warning(self, "Case Price", str(e)); return
+            if mode == "manual" and v["case_price"] <= 0:
+                QMessageBox.warning(self, "Case Price", "Enter the case's price."); return
+            cost, selling_price = cp.price_case(cost, self._get_selling_price(cost, group_id),
+                                                g["cost"] if g else 0.0, g["selling_price"] if g else 0.0,
+                                                case_qty or 1, mode, pct, case_profit_pct)
+            if mode == "manual":
+                selling_price = v["case_price"]
+            self.f_cost[1].setText(str(cost))
+            case_price_mode = None if mode == "markup" else mode
+            pack_discount_pct = pct
         else:
             selling_price = self._get_selling_price(cost, group_id)
 
-        disc1_id = self.f_disc1.currentData()
-        disc2_id = self.f_disc2.currentData()
+        follow_group_discount = self._case_follows_group_discount()
+        disc1_id = None if follow_group_discount else self.f_disc1.currentData()
+        disc2_id = None if follow_group_discount else self.f_disc2.currentData()
         if disc1_id == "custom": disc1_id = None
         if disc2_id == "custom": disc2_id = None
 
@@ -636,44 +785,96 @@ class ProductDialog(QDialog):
             case_qty=case_qty,
             case_product_id=case_product_id,
             case_variant_group_id=case_variant_group_id,
+            case_price_mode=case_price_mode,
+            pack_discount_pct=pack_discount_pct,
             discount_level1_id=disc1_id,
             discount_level2_id=disc2_id,
         )
-        if self.f_disc1.currentData() == "custom":
+        if follow_group_discount:
+            # the case keeps no discount of its own: the cashier reads the group's, live
+            for k in ("inline_discount1_qty", "inline_discount1_pct", "inline_discount2_qty", "inline_discount2_pct"):
+                kwargs[k] = None
+        elif self.f_disc1.currentData() == "custom":
             kwargs["inline_discount1_qty"] = self.f_disc1_qty.value()
             kwargs["inline_discount1_pct"] = self.f_disc1_pct.value()
         elif self.f_disc1.currentData() is not None:
             kwargs["inline_discount1_qty"] = None
             kwargs["inline_discount1_pct"] = None
-        if self.f_disc2.currentData() == "custom":
+        if follow_group_discount:
+            pass
+        elif self.f_disc2.currentData() == "custom":
             kwargs["inline_discount2_qty"] = self.f_disc2_qty.value()
             kwargs["inline_discount2_pct"] = self.f_disc2_pct.value()
         elif self.f_disc2.currentData() is not None:
             kwargs["inline_discount2_qty"] = None
             kwargs["inline_discount2_pct"] = None
 
-        try:
-            if self._editing_product_id:
-                old = get_product_by_id(self._editing_product_id)
-                price_changed = old and round(old["selling_price"], 2) != round(selling_price, 2)
-                cost_changed  = old and round(old["cost"], 4) != round(cost, 4)
-                update_product(self._editing_product_id, **kwargs)
-                if (price_changed or cost_changed) and (alias_group_id or variant_group_id):
-                    self._sync_group_members(
-                        cost, selling_price, alias_group_id, variant_group_id
-                    )
-                if cost_changed and not is_case:
-                    n = cascade_single_cost_to_cases(self._editing_product_id)
-                    if n:
-                        QMessageBox.information(
-                            self, "Case Prices Updated",
-                            f"Cost change cascaded to {n} linked case product{'s' if n != 1 else ''}.\n"
-                            f"Case selling prices have been recalculated."
-                        )
-                QMessageBox.information(self, "Saved", f"'{name}' updated.")
+        if self._case_is_variant_mode() and not follow_group_discount:
+            none_set = all(kwargs.get(k) is None for k in (
+                "discount_level1_id", "discount_level2_id", "inline_discount1_qty", "inline_discount2_qty"))
+            if none_set:
+                # Custom with no discount: all-empty would mean "follow the group", so keep a 0 rule that
+                # says "the shop chose none" (a rule of 0 pieces / 0 % never discounts anything)
+                kwargs["inline_discount1_qty"] = 0
+                kwargs["inline_discount1_pct"] = 0.0
+
+        # ── packaging: Add Single / Add Case / a pair that already exists ──
+        packaging = None
+        if self._pair_role == "case_master":
+            # a case that already has its single: take the new units / single price rule
+            kwargs.update(is_case=1, case_product_id=self._pair_case_product_id, case_master="case",
+                          alias_group_id=None, variant_group_id=None, case_variant_group_id=None,
+                          case_price_mode=None, pack_discount_pct=None, **self.single_panel.pair_fields())
+            packaging = {"kind": "pair_edit", "single_price": self.single_panel.rule.price.value()}
+        elif self.t_add_single.isChecked():
+            packaging = self.single_panel.packaging()
+        elif self.t_add_case.isChecked():
+            packaging = self.addcase_panel.packaging()
+        if self._follower:
+            # a single cut from a case: cost and price come from the case, not from this form
+            for k in ("cost", "selling_price"):
+                kwargs.pop(k, None)
+            if alias_group_id or variant_group_id:
+                # picking a group hands control to it: show what changes and ask first
+                dlg = JoinGroupDialog(self._editing_product_id,
+                                      {"alias_group_id": alias_group_id, "variant_group_id": variant_group_id}, self)
+                if dlg.exec() != QDialog.DialogCode.Accepted:
+                    return
+                packaging = dlg.packaging()
             else:
-                add_product(**kwargs)
-                QMessageBox.information(self, "Added", f"'{name}' added.")
+                for k in ("alias_group_id", "variant_group_id"):
+                    kwargs.pop(k, None)
+
+        try:
+            old = get_product_by_id(self._editing_product_id) if self._editing_product_id else None
+            res = save_product(self._editing_product_id, kwargs, packaging)
+            pid = res["id"]
+            if old and not self._follower:
+                price_changed = round(old["selling_price"], 2) != round(selling_price, 2)
+                cost_changed  = round(old["cost"], 4) != round(cost, 4)
+                if (price_changed or cost_changed) and (alias_group_id or variant_group_id):
+                    self._sync_group_members(cost, selling_price, alias_group_id, variant_group_id)
+            extra = ""
+            if packaging and packaging["kind"] == "add_single":
+                extra = f"\nIts single '{packaging['single_name'].strip().upper()}' was created."
+                if res["moved_stock"]:
+                    extra += f"\n{res['moved_stock']} units of stock moved to the single."
+            elif packaging and packaging["kind"] in ("add_case", "add_group_case"):
+                extra = f"\nIts case '{packaging['case_name'].strip().upper()}' was created."
+            elif packaging and packaging["kind"] == "join_group":
+                extra = "\nThe group took over as master and the case was repriced from it."
+                if res["moved_stock"]:
+                    extra += f"\n{res['moved_stock']} units of stock moved into the group."
+            n = len(res["cases"]) if not (packaging and packaging["kind"] == "join_group") else 0
+            if n:
+                QMessageBox.information(
+                    self, "Case Prices Updated",
+                    f"Cost change cascaded to {n} linked case product{'s' if n != 1 else ''}.\n"
+                    f"Case selling prices have been recalculated.")
+            if old:
+                QMessageBox.information(self, "Saved", f"'{name}' updated.{extra}")
+            else:
+                QMessageBox.information(self, "Added", f"'{name}' added.{extra}")
             self.accept()
         except Exception as e:
             QMessageBox.critical(self, "Error", str(e))
@@ -748,6 +949,7 @@ class ProductDialog(QDialog):
         self.f_price.setText(f"{format_currency(price)}")
         m = self._group_markup(gid)
         self.f_price_hint.setText(f"= {format_currency(cost)} × (1 + {m*100:.0f}%) = {format_currency(price)}" if m and cost else "")
+        self._refresh_pkg_preview()
 
     def _get_selling_price(self, cost, group_id):
         m = self._group_markup(group_id)
@@ -760,6 +962,164 @@ class ProductDialog(QDialog):
             row = con.execute("SELECT profit_margin FROM groups WHERE id=?", (group_id,)).fetchone()
             con.close(); return float(row[0]) if row and row[0] else 0.0
         except: return 0.0
+
+    # ================================================================
+    # PACKAGING: Case Item / Add Single / Add Case
+    # ================================================================
+
+    def _reset_packaging(self):
+        for cb in (self.t_add_single, self.t_add_case):
+            cb.blockSignals(True); cb.setChecked(False); cb.blockSignals(False)
+        for cb in (self.t_case, self.t_add_single, self.t_add_case):
+            cb.setEnabled(True); cb.setToolTip(cb.toolTip())
+        self.single_panel.clear(); self.single_panel.setVisible(False)
+        self.addcase_panel.clear(); self.addcase_panel.setVisible(False)
+        self.case_rule.set_values("markup", None, 0.0)
+        self.case_rule2.set_values("markup", None, 0.0)
+        self.f_case_disc_src.blockSignals(True); self.f_case_disc_src.setCurrentIndex(0)   # Custom
+        self.f_case_disc_src.blockSignals(False)
+        self.pack_note.setVisible(False)
+        self._follower = False
+        self._pair_role = None
+        self._pair_case_product_id = None
+        self.f_cost[1].setEnabled(True)
+        self.f_alias_group.setEnabled(True); self.f_variant_group.setEnabled(True)
+        self._sync_type_ui()
+
+    def _on_pkg_changed(self, which: str, state):
+        """Case Item, Add Single and Add Case are three ways of describing a pair: at most one."""
+        if bool(state):
+            for key, cb in (("case", self.t_case), ("single", self.t_add_single), ("addcase", self.t_add_case)):
+                if key != which and cb.isChecked():
+                    cb.blockSignals(True); cb.setChecked(False); cb.blockSignals(False)
+        self._on_case_toggled(self.t_case.isChecked())
+        single, addcase = self.t_add_single.isChecked(), self.t_add_case.isChecked()
+        self.single_panel.setVisible(single)
+        self.addcase_panel.setVisible(addcase)
+        if single:
+            # a case can't be in an alias or variant group
+            self.f_alias_group.clear_value(); self.f_variant_group.clear_value()
+        self.f_alias_group.setEnabled(not single)
+        self.f_variant_group.setEnabled(not single)
+        if single or self.t_case.isChecked():
+            self.stock_section.setVisible(False)
+        else:
+            self.stock_section.setVisible(bool(self._editing_product_id))
+        self._refresh_pkg_preview()
+        self._sync_type_ui()
+        if bool(state) and which in ("single", "addcase"):
+            # the panel sits below the fold at 720 px: bring it into view
+            panel = self.single_panel if which == "single" else self.addcase_panel
+            QTimer.singleShot(0, lambda: self._scroll.ensureWidgetVisible(panel, 0, 24))
+
+    # ── Type bar: Regular item | Case, and what a case is made of ─────────────
+
+    def _type_button(self, text: str) -> QPushButton:
+        b = QPushButton(text); b.setCheckable(True); b.setFixedHeight(34); b.setMinimumWidth(120)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setStyleSheet(
+            f"QPushButton{{background:{WHITE};color:{DARK_CARD};border:1.5px solid {BORDER};border-radius:17px;"
+            f"font-size:12px;font-weight:600;padding:0 16px;}}"
+            f"QPushButton:hover{{border-color:{AMBER};}}"
+            f"QPushButton:checked{{background:{AMBER};color:{DARK};border-color:{AMBER};font-weight:700;}}"
+            f"QPushButton:disabled{{color:{MUTED};background:#f2efe9;}}")
+        return b
+
+    def _is_case_type(self) -> bool:
+        return self.t_case.isChecked() or self.t_add_single.isChecked()
+
+    def _on_type_clicked(self, which: str):
+        if which == "regular":
+            if self.t_case.isChecked(): self.t_case.setChecked(False)
+            if self.t_add_single.isChecked(): self.t_add_single.setChecked(False)
+        else:
+            if self.t_add_case.isChecked(): self.t_add_case.setChecked(False)
+            if not self._is_case_type():
+                self._apply_made_of()
+                # a case can't be in an alias or variant group
+                self.f_alias_group.clear_value(); self.f_variant_group.clear_value()
+        self._sync_type_ui()
+
+    def _on_made_of_changed(self):
+        self._apply_made_of()
+        self._sync_type_ui()
+
+    def _apply_made_of(self):
+        """Turn the 'Made of' choice into the dialog's internal case state."""
+        key = self.made_of.currentData()
+        if key == "single_new":
+            self.t_add_single.setChecked(True)
+        else:
+            if self.t_add_single.isChecked(): self.t_add_single.setChecked(False)
+            self.t_case.setChecked(True)
+            self._select_case_mode(key == "single_existing")
+
+    def _sync_type_ui(self):
+        """Make the Type bar, 'Made of', and what a case hides agree with the dialog's state."""
+        if not hasattr(self, "type_case") or not hasattr(self, "single_panel"):
+            return
+        is_case = self._is_case_type()
+        locked = not self.t_case.isEnabled()            # a linked case / follower can't change type
+        for b, on in ((self.type_regular, not is_case), (self.type_case, is_case)):
+            b.blockSignals(True); b.setChecked(on); b.blockSignals(False)
+            b.setEnabled(not locked)
+        self.made_of_lbl.setVisible(is_case); self.made_of.setVisible(is_case)
+        if self.t_add_single.isChecked():
+            idx = 0
+        elif self.t_case.isChecked():
+            idx = 1 if self.case_mode_linked.isChecked() else 2
+        else:
+            idx = self.made_of.currentIndex()
+        self.made_of.blockSignals(True); self.made_of.setCurrentIndex(idx); self.made_of.blockSignals(False)
+        self.made_of.setEnabled(not locked)
+        self.made_of.model().item(0).setEnabled(self.t_add_single.isEnabled())   # a linked case can't be re-made
+        self.t_add_case.setVisible(not is_case)
+        self.group_box.setVisible(not is_case)
+        self.f_cost[0].setText("Cost of the whole case" if is_case else "Cost")
+
+    def _current_cost_price(self) -> tuple[float, float]:
+        try:
+            cost = float(self.f_cost[1].text() or 0)
+        except ValueError:
+            return 0.0, 0.0
+        return cost, self._get_selling_price(cost, self.f_group.currentData())
+
+    def _refresh_pkg_group(self):
+        """Offer 'a mixed case of the whole group' in Add Case when this product is in a variant group."""
+        if not hasattr(self, "addcase_panel"):
+            return
+        gid = self.f_variant_group.selected_id()
+        self.addcase_panel.set_group(get_variant_group_by_id(gid) if gid else None)
+
+    def _refresh_pkg_preview(self):
+        if not hasattr(self, "single_panel"):
+            return
+        self._refresh_pkg_group()
+        cost, price = self._current_cost_price()
+        self.single_panel.update_preview(cost, price)
+        if self._editing_product_id and self._pair_role == "single_master":
+            p = get_product_by_id(self._editing_product_id)
+            if p:
+                cost, price = p["effective_cost"], p["effective_selling_price"]
+        self.addcase_panel.update_preview(cost, price)
+
+    def _unlink(self):
+        pid = self._editing_product_id
+        if not pid:
+            return
+        r = QMessageBox.question(
+            self, "Unlink single",
+            "Unlink the single from this case?\n\nBoth stay as ordinary products with the prices they have "
+            "now. The single will no longer follow the case.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if r != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            save_product(pid, {}, {"kind": "unlink"})
+        except Exception as e:
+            QMessageBox.critical(self, "Error", str(e)); return
+        QMessageBox.information(self, "Unlinked", "The case and its single are now separate products.")
+        self.accept()
 
     # ================================================================
     # CASE TOGGLE + MODE SWITCH
@@ -778,6 +1138,7 @@ class ProductDialog(QDialog):
             self.f_group.setEnabled(True)
             self.f_group.setToolTip("")
             self.stock_section.setVisible(bool(self._editing_product_id))
+            self._apply_case_discount_state()
 
     def _select_case_mode(self, linked: bool):
         """Enforce the two case-mode checkboxes as a two-way exclusive
@@ -801,6 +1162,7 @@ class ProductDialog(QDialog):
             self._on_case_parent_changed()
         else:
             self._on_case_variant_group_changed()
+        self._apply_case_discount_state()
 
     # ── Mode 1 helpers ────────────────────────────────────────────────────────
 
@@ -808,6 +1170,12 @@ class ProductDialog(QDialog):
         self.f_case_parent.exclude_id(self._editing_product_id)
         self.f_case_parent.set_value(select_id)
         self._on_case_parent_changed()
+
+    def _case_profit(self) -> float:
+        try:
+            return float(cfg_get("case_profit_pct", "0.10"))
+        except (ValueError, TypeError):
+            return 0.10
 
     def _on_case_parent_changed(self):
         parent_id = self.f_case_parent.selected_id()
@@ -819,11 +1187,21 @@ class ProductDialog(QDialog):
         else:
             parent = get_product_by_id(parent_id)
             if parent:
-                derived = parent["cost"] * qty
-                self.f_case_cost_hint.setText(
-                    f"Cost = ${parent['cost']:.4f} × {qty} = ${derived:.4f}  "
-                    f"(auto-set on save)"
-                )
+                u_cost, u_price = parent["effective_cost"], parent["effective_selling_price"]
+                v = self.case_rule.values()
+                try:
+                    mode, pct = cp.check_case_mode(v["case_price_mode"], v["pack_discount_pct"])
+                    c_cost, c_price = cp.price_case(0.0, v["case_price"], u_cost, u_price, qty, mode, pct,
+                                                    self._case_profit())
+                    if mode == "manual":
+                        c_price = v["case_price"]
+                    save = cp.savings(u_price, qty, c_price)
+                    tail = f"  ·  saves {format_currency(save)} vs {qty} singles" if save > 0 else ""
+                    self.f_case_cost_hint.setText(
+                        f"Cost = ${u_cost:.4f} × {qty} = ${c_cost:.4f}  ·  price {format_currency(c_price)}{tail}  "
+                        f"(auto-set on save)")
+                except ValueError as e:
+                    self.f_case_cost_hint.setText(str(e))
                 parent_group = parent.get("group_id")
                 for i in range(self.f_group.count()):
                     if self.f_group.itemData(i) == parent_group:
@@ -847,10 +1225,12 @@ class ProductDialog(QDialog):
             return
         parent = get_product_by_id(parent_id)
         stock = parent["stock"] if parent else 0
-        cases_avail = stock // qty
-        remainder   = stock % qty
+        cases_avail = max(0, stock) // qty
+        remainder   = max(0, stock) % qty
         txt = (f"Parent stock: {stock} unit{'s' if stock != 1 else ''}  →  "
                f"~{cases_avail} case{'s' if cases_avail != 1 else ''} available")
+        if stock < 0:
+            txt += f"  (oversold by {-stock})"
         if remainder:
             txt += f"  (+{remainder} loose unit{'s' if remainder != 1 else ''})"
         self.case_stock_lbl.setText(txt)
@@ -894,22 +1274,38 @@ class ProductDialog(QDialog):
         self.f_case_variant_group_combo.blockSignals(False)
         self._on_case_variant_group_changed()
 
-    def _on_case_variant_group_changed(self):
+    def _on_case_variant_group_changed(self, *_):
         gid = self.f_case_variant_group_combo.currentData()
         if not gid:
             self.case_grp_info_lbl.setText("")
             self.pool_stock_lbl.setText("Select a variant group to see its stock.")
             self.pool_restock_add_btn.setEnabled(False)
             self.pool_restock_remove_btn.setEnabled(False)
+            self._apply_case_discount_state()
             return
         g = get_variant_group_by_id(gid)
         if not g: return
         qty = self.f_case_qty2.value() or 1
-        derived_cost = round(g["cost"] * qty, 4)
+        v = self.case_rule2.values()
+        try:
+            mode, pct = cp.check_case_mode(v["case_price_mode"], v["pack_discount_pct"])
+            c_cost, c_price = cp.price_case(0.0, v["case_price"], g["cost"], g["selling_price"], qty, mode, pct,
+                                            self._case_profit())
+            if mode == "manual":
+                c_price = v["case_price"]
+            save = cp.savings(g["selling_price"], qty, c_price)
+            tail = f"  ·  saves {format_currency(save)} vs {qty} singles" if save > 0 else ""
+            price_line = (f"Case cost = ${g['cost']:.4f} × {qty} = ${c_cost:.4f}  ·  "
+                          f"price {format_currency(c_price)}{tail}  (auto-set on save)")
+            # show the figures that will be saved, so the Cost field is not left stale
+            if g["cost"] > 0:
+                self.f_cost[1].setText(str(c_cost))
+                self.f_price.setText(format_currency(c_price))   # after the cost, which also redraws it
+        except ValueError as e:
+            price_line = str(e)
         self.case_grp_info_lbl.setText(
             f"Group cost/unit: ${g['cost']:.4f}   Group price/unit: {format_currency(g['selling_price'])}\n"
-            f"Case cost = ${g['cost']:.4f} × {qty} = ${derived_cost:.4f}  (auto-set on save)"
-        )
+            + price_line)
         stock = g["stock"]
         self.pool_stock_lbl.setText(
             f"Group stock: {stock} unit{'s' if stock != 1 else ''} available "
@@ -917,6 +1313,50 @@ class ProductDialog(QDialog):
         self.pool_restock_add_btn.setEnabled(True)
         self.pool_restock_remove_btn.setEnabled(True)
         self.pool_restock_feedback.setText("")
+        self._apply_case_discount_state()
+
+    # ── Discounts of a case of a variant group ──────────────────────────────
+
+    def _case_is_variant_mode(self) -> bool:
+        return bool(self.t_case.isChecked() and self.case_mode_variant.isChecked()
+                    and self.f_case_variant_group_combo.currentData())
+
+    def _case_follows_group_discount(self) -> bool:
+        """True when this case should carry no discount of its own and follow its variant group's."""
+        return self._case_is_variant_mode() and self.f_case_disc_src.currentData() == "group"
+
+    def _set_disc_widgets(self, d: dict | None):
+        """Show a set of discount settings (a variant group's row, or nothing) in the Discounts fields."""
+        d = d or {}
+        for t in ("1", "2"):
+            combo = getattr(self, f"f_disc{t}"); custom = getattr(self, f"f_disc{t}_custom")
+            qty, pct = d.get(f"inline_discount{t}_qty"), d.get(f"inline_discount{t}_pct")
+            want = "custom" if (qty and pct) else d.get(f"discount_level{t}_id")
+            for i in range(combo.count()):
+                if combo.itemData(i) == want:
+                    combo.setCurrentIndex(i); break
+            else:
+                combo.setCurrentIndex(0)
+            if qty and pct:
+                getattr(self, f"f_disc{t}_qty").setValue(int(qty))
+                getattr(self, f"f_disc{t}_pct").setValue(float(pct))
+            custom.setVisible(want == "custom")
+
+    def _apply_case_discount_state(self, *_):
+        """'Use the group's discount' shows the group's discounts read-only; 'Custom' leaves the fields editable."""
+        if not hasattr(self, "f_case_disc_src"):
+            return
+        follow = self._case_follows_group_discount()
+        if follow:
+            g = get_variant_group_by_id(self.f_case_variant_group_combo.currentData())
+            self._set_disc_widgets(g)
+        elif getattr(self, "_disc_showing_group", False):
+            self._set_disc_widgets(None)        # leaving the group's values: start the custom ones clean
+        self._disc_showing_group = follow
+        for w in (self.f_disc1, self.f_disc2, self.f_disc1_qty, self.f_disc1_pct, self.f_disc2_qty, self.f_disc2_pct):
+            w.setEnabled(not follow)
+        self.f_case_disc_src.setToolTip(
+            "Custom: this case has its own discount (or none). Group: it follows the group's discount.")
 
     def _create_variant_group_inline(self):
         dlg = QDialog(self); dlg.setWindowTitle("New Variant Group")
@@ -1071,8 +1511,8 @@ class ProductDialog(QDialog):
             f"QComboBox{{background:{WHITE};color:{DARK_CARD};border:1px solid {BORDER};"
             f"border-radius:7px;padding:0 10px;font-size:12px;font-weight:400;}}"
             f"QComboBox:focus{{border-color:{AMBER};}}"
-            f"QComboBox::drop-down{{border:none;width:20px;}}"
-            f"QComboBox::down-arrow{{width:10px;height:10px;}}"
+            f"QComboBox::drop-down{{border:none;width:24px;}}"
+            f"QComboBox::down-arrow{{image:url({chevron_png(MUTED)});width:12px;height:12px;}}"
             f"QComboBox QAbstractItemView{{background:{WHITE};color:{DARK_CARD};"
             f"border:1px solid {BORDER};outline:none;"
             f"selection-background-color:{AMBER};selection-color:{DARK};}}"

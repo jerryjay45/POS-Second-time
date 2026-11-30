@@ -69,3 +69,30 @@ def checkmark_png(color: str = "#FFFFFF", size: int = 16) -> str:
     p.end()
     pm.save(path, "PNG")
     return path.replace("\\", "/")
+
+
+def chevron_png(color: str = "#555555", size: int = 12) -> str:
+    """Cached path to a small down-arrow PNG, for a QComboBox::down-arrow `image:url(...)`.
+    Without an image the arrow is not drawn on every platform, and a dropdown then looks like
+    plain text."""
+    safe = f"{color.lstrip('#').upper()}_{size}"
+    path = os.path.join(tempfile.gettempdir(), f"pos_chevron_{safe}.png")
+    if os.path.exists(path):
+        return path.replace("\\", "/")
+
+    scale = 8
+    s = size * scale
+    pm = QPixmap(s, s)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(s * 0.16)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.drawLine(int(s * 0.18), int(s * 0.36), int(s * 0.50), int(s * 0.68))
+    p.drawLine(int(s * 0.50), int(s * 0.68), int(s * 0.82), int(s * 0.36))
+    p.end()
+    pm.save(path, "PNG")
+    return path.replace("\\", "/")

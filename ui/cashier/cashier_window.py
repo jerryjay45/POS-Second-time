@@ -7,6 +7,8 @@ Layout:
   Topbar | [F1-F8 sidebar] | [Center: qty+search, results list, cart table, bottom btns] | [Right: cart nav, last change, totals]
 """
 
+from html import escape
+
 from PyQt6.QtWidgets import (  # cashier_window
 
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -15,20 +17,25 @@ from PyQt6.QtWidgets import (  # cashier_window
     QSpinBox, QMessageBox, QDialog,
 )
 from PyQt6.QtCore import Qt, QTimer, QDateTime, QSize
-from PyQt6.QtGui  import QColor, QKeySequence
+from PyQt6.QtGui  import QColor, QKeySequence, QShortcut
 
 from ui.base_window   import BaseWindow
+from ui.cashier.search_settings_dialog import SearchSettingsDialog
 from utils.currency   import format_currency
 from ui.shared.icons  import draw_icon
 from ui.shared.theme  import (
     AMBER, AMBER_DARK, AMBER_LIGHT, AMBER_LIGHTEST, AMBER_BG,
-    DARK, DARK_2, DARK_3, DARK_4, DARK_CARD,
+    DARK, DARK_2, DARK_3, DARK_4, DARK_CARD, symbol_font,
     WARM_WHITE, WHITE, BORDER, BORDER_LIGHT, MUTED, LABEL_TEXT,
     RED, RED_LIGHT, GREEN,
 )
+from core            import cashier_prefs
 from core.db_users    import open_session, add_session_sales, get_open_session
 from core.db_config   import get_quick_keys, gct_rate, get_bool
-from core.db_products import get_product_by_barcode, get_products, get_product_by_id
+from core.db_products import (get_product_by_barcode, get_product_by_id,
+                              cashier_search, SEARCH_MODES,
+                              describe_packs, line_name,
+                              stock_words)
 from core.db_config   import get_quick_keys, gct_rate, get_business
 from PyQt6.QtCore import pyqtSignal
 
@@ -56,6 +63,13 @@ class CashierWindow(BaseWindow):
                        "border-radius:6px;font-size:12px;font-weight:bold;"
                        "padding:5px 8px;margin:2px 0 2px 0;")
 
+    # Search box hint per mode. Enter on an empty box is checkout in every mode.
+    _SEARCH_HINTS = {
+        "code":   "Scan or type a barcode",
+        "name":   "Type a product name",
+        "hybrid": "Scan or search products",
+    }
+
     def __init__(self, user: dict, parent=None):
         super().__init__(parent)
         self.user          = user
@@ -63,6 +77,10 @@ class CashierWindow(BaseWindow):
         self._quick_keys   = self._load_quick_keys()
         self._disc_rules   = self._load_discount_rules()
         self._last_txn_id  = None
+
+        # This cashier's own search settings (see core/cashier_prefs.py).
+        self._prefs       = cashier_prefs.load(user["id"])
+        self._search_mode = cashier_prefs.starting_mode(self._prefs)
 
         # Manager-controlled feature flags (read once at login)
         from core.db_config import get_bool, get_int
@@ -158,7 +176,38 @@ class CashierWindow(BaseWindow):
         """)
         logout.clicked.connect(self._handle_logout)
 
+        # One button showing the search type; each press moves to the next.
+        # NoFocus keeps the scanner's keystrokes going to the search box.
+        self._mode_btn = QPushButton()
+        self._mode_btn.setFixedSize(130, 30)
+        self._mode_btn.setToolTip("Search type. Press Insert to change it.")
+        self._mode_btn.clicked.connect(self._next_search_mode)
+
+        gear = QPushButton("\u2699")
+        gear.setFont(symbol_font())
+        gear.setFixedSize(30, 30)
+        gear.setToolTip("Cashier settings")
+        gear.clicked.connect(self._open_search_settings)
+
+        for btn, size in ((self._mode_btn, 12), (gear, 17)):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            # padding:0 so no inherited padding can clip the text.
+            btn.setStyleSheet(f"""
+                QPushButton{{background:{DARK};color:white;border:2px solid {AMBER};
+                border-radius:15px;padding:0;font-size:{size}px;font-weight:600;}}
+                QPushButton:hover{{background:{DARK_4};}}
+            """)
+
+        # A shortcut works whichever box or list has the keyboard.
+        QShortcut(QKeySequence(Qt.Key.Key_Insert), self).activated.connect(
+            self._next_search_mode)
+
         lay.addWidget(left)
+        lay.addSpacing(20)
+        lay.addWidget(self._mode_btn)
+        lay.addSpacing(6)
+        lay.addWidget(gear)
         lay.addStretch()
         lay.addWidget(self._clock_lbl)
         lay.addStretch()
@@ -237,7 +286,6 @@ class CashierWindow(BaseWindow):
 
         self.search_input = QLineEdit()
         self.search_input.setFixedHeight(34)
-        self.search_input.setPlaceholderText("Scan or search products  ·  ↵ on empty = Checkout")
         self.search_input.setStyleSheet(f"""
             QLineEdit{{background:white;color:{DARK_CARD};
             border:2px solid #888;border-radius:17px;
@@ -260,6 +308,8 @@ class CashierWindow(BaseWindow):
         input_lay.addWidget(qty_lbl)
         input_lay.addWidget(self.qty_spinbox)
         input_lay.addWidget(self.search_input, stretch=1)
+
+        self._apply_search_mode()
         input_lay.addWidget(checkout_btn)
         lay.addWidget(input_bar)
 
@@ -279,7 +329,7 @@ class CashierWindow(BaseWindow):
         self.results_list.setStyleSheet(f"""
             QListWidget{{background:{WHITE};color:{DARK_CARD};
             border:1px solid {BORDER};border-radius:8px;font-size:13px;}}
-            QListWidget::item{{padding:8px 14px;border-bottom:1px solid {BORDER_LIGHT};}}
+            QListWidget::item{{padding:0px;border-bottom:1px solid {BORDER_LIGHT};}}
             QListWidget::item:selected{{background:{AMBER};color:{DARK};}}
             QListWidget::item:hover{{background:{AMBER_LIGHTEST};}}
         """)
@@ -626,7 +676,47 @@ class CashierWindow(BaseWindow):
     # SEARCH
     # ================================================================
 
+    def _search_hint(self) -> str:
+        return f"{self._SEARCH_HINTS[self._search_mode]}  ·  ↵ on empty = Checkout"
+
+    def _apply_search_mode(self):
+        self._mode_btn.setText(f"Search: {self._search_mode.title()}")
+        self.search_input.setPlaceholderText(self._search_hint())
+
+    def _next_search_mode(self):
+        i = SEARCH_MODES.index(self._search_mode)
+        self._set_search_mode(SEARCH_MODES[(i + 1) % len(SEARCH_MODES)])
+
+    def _set_search_mode(self, mode: str):
+        self._search_mode = mode
+        cashier_prefs.save(self.user["id"], search_mode=mode)
+        self._apply_search_mode()
+        # Results from the previous mode no longer apply; typed text stays.
+        self.results_list.setVisible(False)
+        self.match_lbl.setVisible(False)
+        self.search_input.setFocus()
+
+    def _open_search_settings(self):
+        dlg = SearchSettingsDialog(self._prefs, self.user["full_name"], parent=self)
+        if dlg.exec():
+            cashier_prefs.save(self.user["id"], **dlg.values())
+            self._prefs = cashier_prefs.load(self.user["id"])
+            if self._prefs["after_add"] == "return":
+                self._set_search_mode(self._prefs["return_mode"])
+        self.search_input.setFocus()
+
+    def _dismiss_search(self):
+        """Esc: close the results and empty the box. Nothing was added, so the
+        quantity and search type stay as they are."""
+        self.search_input.clear()
+        self.results_list.setVisible(False)
+        self.match_lbl.setVisible(False)
+        self.match_lbl.clear()
+        self.search_input.setFocus()
+
     def _search_key_press(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self._dismiss_search(); return
         if event.key() == Qt.Key.Key_Up:
             self.qty_spinbox.setFocus(); self.qty_spinbox.selectAll(); return
         elif event.key() == Qt.Key.Key_Down:
@@ -636,7 +726,9 @@ class CashierWindow(BaseWindow):
         QLineEdit.keyPressEvent(self.search_input, event)
 
     def _results_key_press(self, event):
-        if event.key() == Qt.Key.Key_Down:
+        if event.key() == Qt.Key.Key_Escape:
+            self._dismiss_search()
+        elif event.key() == Qt.Key.Key_Down:
             cur = self.results_list.currentRow()
             if cur < self.results_list.count()-1:
                 self.results_list.setCurrentRow(cur+1)
@@ -665,16 +757,15 @@ class CashierWindow(BaseWindow):
         if not text:
             self._handle_checkout(); return
 
-        # Try exact barcode
-        p = get_product_by_barcode(text)
+        # What counts as a match depends on the Code / Name / Hybrid switch.
+        # Ask for one more row than we show so we can tell the cashier when
+        # there are more matches than fit ("31+").
+        p, results = cashier_search(text, self._search_mode,
+                                    limit=self._SEARCH_LIMIT + 1)
         if p:
             self._add_to_cart(p, qty)
             self._clear_search(); return
 
-        # Full-text search. Ask for one more row than we show so we can tell
-        # the cashier when there are more matches than fit ("31+").
-        results = get_products(search=text, limit=self._SEARCH_LIMIT + 1,
-                               relevance=True)
         overflow = len(results) > self._SEARCH_LIMIT
         results  = results[:self._SEARCH_LIMIT]
         if len(results) == 1:
@@ -698,7 +789,7 @@ class CashierWindow(BaseWindow):
         from PyQt6.QtCore import QTimer
         def _restore():
             self.search_input.setStyleSheet(original)
-            self.search_input.setPlaceholderText("Scan or search products  ·  ↵ on empty = Checkout")
+            self.search_input.setPlaceholderText(self._search_hint())
         QTimer.singleShot(1200, _restore)
 
     def _show_results(self, results, overflow: bool = False):
@@ -713,11 +804,11 @@ class CashierWindow(BaseWindow):
             self.match_lbl.setStyleSheet(self._MATCH_LBL_NORMAL)
             self.match_lbl.setText(f'0 matches for "{q}"')
         else:
+            # Stock figures are only kept up to date when tracking is on.
+            from core.db_config import get_bool
+            show_stock = get_bool("stock_tracking", False)
             for p in results:
-                tag = "  [GCT]" if p["gct_applicable"] else "  [No GCT]"
-                item = QListWidgetItem(f"  {p['name']}  —  {format_currency(p['effective_selling_price'])}{tag}")
-                item.setData(Qt.ItemDataRole.UserRole, p)
-                self.results_list.addItem(item)
+                self._add_result_row(p, show_stock)
             n = len(results)
             if overflow:
                 # Deliberately loud (not the muted grey of the normal count) so a
@@ -733,6 +824,31 @@ class CashierWindow(BaseWindow):
         self.match_lbl.setVisible(True)
         self.results_list.setVisible(True)
 
+    def _add_result_row(self, p: dict, show_stock: bool):
+        """One search result: name, coloured case/single mark, price, GCT, stock.
+        The colours are solid so they stay readable on the amber selected row."""
+        text = escape(p["name"])
+        if p["pack_label"]:
+            colour = "#9a4d00" if p["is_case"] else "#5f5b55"
+            text += (f'&nbsp;&nbsp;<span style="background-color:{colour};color:white;'
+                     f'font-weight:bold;">&nbsp;{p["pack_label"]}&nbsp;</span>')
+        text += f'&nbsp;&nbsp;—&nbsp;&nbsp;{escape(format_currency(p["effective_selling_price"]))}'
+        text += "&nbsp;&nbsp;[GCT]" if p["gct_applicable"] else "&nbsp;&nbsp;[No GCT]"
+        if show_stock:
+            text += f"&nbsp;&nbsp;·&nbsp;&nbsp;Stock: {stock_words(p)}"
+
+        label = QLabel(text)
+        label.setTextFormat(Qt.TextFormat.RichText)
+        label.setContentsMargins(14, 0, 14, 0)
+        label.setStyleSheet(f"background:transparent;color:{DARK_CARD};font-size:13px;")
+        # Clicks must reach the list row underneath.
+        label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        item = QListWidgetItem()
+        item.setData(Qt.ItemDataRole.UserRole, p)
+        item.setSizeHint(QSize(0, 36))
+        self.results_list.addItem(item)
+        self.results_list.setItemWidget(item, label)
+
     def _add_from_results(self, item):
         p = item.data(Qt.ItemDataRole.UserRole)
         if p:
@@ -740,6 +856,10 @@ class CashierWindow(BaseWindow):
             self._clear_search()
 
     def _clear_search(self):
+        """Reset the search area. Only called once an item has been added."""
+        if self._prefs["after_add"] == "return":
+            self._search_mode = self._prefs["return_mode"]
+            self._apply_search_mode()
         self.search_input.clear()
         self.qty_spinbox.setValue(1)
         self.results_list.setVisible(False)
@@ -776,7 +896,9 @@ class CashierWindow(BaseWindow):
                 self._apply_discount(item)
                 self._refresh_table(); self._update_totals(); return
 
+        describe_packs([product])      # also covers scans and quick keys
         item = {
+            "pack_label":       product["pack_label"],
             "id":               pid,
             "name":             product["name"],
             "qty":              qty,
@@ -801,11 +923,13 @@ class CashierWindow(BaseWindow):
 
         # Low stock warning
         if self._low_stock_warning:
-            stock = product.get("effective_stock", 0)
+            # sell_stock (from describe_packs above): for a linked case, the full
+            # cases the shared stock makes, not the case row's own stock.
+            stock = product["sell_stock"]
             if stock <= self._low_stock_threshold:
-                self._show_low_stock_banner(product["name"], stock)
+                self._show_low_stock_banner(line_name(product), stock_words(product))
 
-    def _show_low_stock_banner(self, name: str, stock: int):
+    def _show_low_stock_banner(self, name: str, stock: str):
         """Brief warning banner when a product is low on stock."""
         from PyQt6.QtWidgets import QFrame, QLabel, QHBoxLayout
         from PyQt6.QtCore import QTimer
@@ -820,7 +944,7 @@ class CashierWindow(BaseWindow):
         banner.setFixedSize(320, 48)
         bl = QHBoxLayout(banner)
         bl.setContentsMargins(14, 0, 14, 0)
-        lbl = QLabel(f"⚠  Low stock: {name}  ({stock} remaining)")
+        lbl = QLabel(f"⚠  Low stock: {name}  ({stock})")
         lbl.setStyleSheet("color:white;font-size:11px;font-weight:600;background:transparent;")
         bl.addWidget(lbl)
         # y=100 clears both the 44px topbar and the 50px search/checkout
@@ -1054,7 +1178,7 @@ class CashierWindow(BaseWindow):
             disc_t = round(disc * item["qty"], 2)
             dc     = AMBER_TABLE_TEXT if disc > 0 else "#767676"  # "#aaa" measured 2.3:1 on white, failed badly
 
-            self.cart_table.setItem(row, 0, cell(item["name"]))
+            self.cart_table.setItem(row, 0, cell(line_name(item)))
 
             # Inline qty spinbox
             qty_spin = QSpinBox()
