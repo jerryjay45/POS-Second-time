@@ -924,11 +924,16 @@ class CashierWindow(BaseWindow):
 
         # Low stock warning
         if self._low_stock_warning:
-            stock = product.get("effective_stock", 0)
+            # sell_stock (from describe_packs above): for a linked case, the full
+            # cases the shared stock makes, not the case row's own stock.
+            stock = product["sell_stock"]
             if stock <= self._low_stock_threshold:
-                self._show_low_stock_banner(product["name"], stock)
+                unit = ""
+                if product["is_case"]:
+                    unit = " case" if stock == 1 else " cases"
+                self._show_low_stock_banner(line_name(product), f"{stock}{unit}")
 
-    def _show_low_stock_banner(self, name: str, stock: int):
+    def _show_low_stock_banner(self, name: str, stock: str):
         """Brief warning banner when a product is low on stock."""
         from PyQt6.QtWidgets import QFrame, QLabel, QHBoxLayout
         from PyQt6.QtCore import QTimer
