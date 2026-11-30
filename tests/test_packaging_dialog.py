@@ -277,5 +277,120 @@ class GroupPackaging(unittest.TestCase):
         self.assertEqual(P.get_product_by_id(case)["case_master"], "case")
 
 
+class TypeBar(unittest.TestCase):
+    """Regular item | Case at the top of the dialog, and what a case is made of."""
+
+    def setUp(self):
+        C.set("case_profit_pct", "0.10")
+        SHOWN.clear()
+
+    def test_it_opens_as_a_regular_item(self):
+        d = ProductDialog(USER)
+        self.assertTrue(d.type_regular.isChecked() and not d.type_case.isChecked())
+        self.assertFalse(d.made_of.isVisibleTo(d))
+        self.assertTrue(d.group_box.isVisibleTo(d) and d.t_add_case.isVisibleTo(d))
+
+    def test_choosing_case_shows_made_of_and_hides_what_a_case_cannot_have(self):
+        d = ProductDialog(USER)
+        d.f_variant_group.set_value(P.add_variant_group(f"G {_bc()}", 1.0, 1.8, 5))
+        d.type_case.click()
+        self.assertTrue(d.type_case.isChecked() and not d.type_regular.isChecked())
+        self.assertTrue(d.made_of.isVisibleTo(d))
+        self.assertFalse(d.group_box.isVisibleTo(d) or d.t_add_case.isVisibleTo(d))
+        self.assertIsNone(d.f_variant_group.selected_id(), "a case can't be in a group")
+        self.assertEqual(d.f_cost[0].text(), "Cost of the whole case")
+        d.type_regular.click()
+        self.assertTrue(d.group_box.isVisibleTo(d) and d.t_add_case.isVisibleTo(d))
+        self.assertEqual(d.f_cost[0].text(), "Cost")
+
+    def test_each_made_of_choice_shows_its_own_panel(self):
+        d = ProductDialog(USER)
+        d.type_case.click()
+        self.assertTrue(d.single_panel.isVisibleTo(d) and not d.case_box.isVisibleTo(d))     # a new single
+        d.made_of.setCurrentIndex(1); d._on_made_of_changed()
+        self.assertTrue(d.case_box.isVisibleTo(d) and d.case_mode1_frame.isVisibleTo(d))     # an existing single
+        self.assertFalse(d.single_panel.isVisibleTo(d))
+        d.made_of.setCurrentIndex(2); d._on_made_of_changed()
+        self.assertTrue(d.case_mode2_frame.isVisibleTo(d) and not d.case_mode1_frame.isVisibleTo(d))   # a variant group
+        d.made_of.setCurrentIndex(0); d._on_made_of_changed()
+        self.assertTrue(d.single_panel.isVisibleTo(d) and not d.case_box.isVisibleTo(d))
+
+    def test_save_a_case_made_of_a_new_single(self):
+        d = ProductDialog(USER)
+        fill(d, "TONIC CASE 24", "24.00")
+        d.type_case.click()
+        d.single_panel.name.setText("tonic 300ml"); d.single_panel.barcode.setText(_bc())
+        d.single_panel.rule.premium.setValue(20.0)
+        d._save()
+        self.assertEqual(d.result(), 1)
+        case = P.get_product_by_barcode(d.f_barcode[1].text())
+        self.assertEqual(P.get_pack_info(case["id"])["role"], "case_master")
+
+    def test_save_a_case_made_of_an_existing_single(self):
+        single = P.add_product(_bc(), "BEER 330ML", 1.50, 2.50)
+        d = ProductDialog(USER)
+        fill(d, "BEER CASE 24", "0")
+        d.type_case.click()
+        d.made_of.setCurrentIndex(1); d._on_made_of_changed()
+        d.f_case_parent.set_value(single); d.f_case_qty.setValue(24)
+        d._save()
+        self.assertEqual(d.result(), 1)
+        case = P.get_product_by_barcode(d.f_barcode[1].text())
+        self.assertEqual((case["case_product_id"], case["cost"]), (single, 36.00))
+
+    def test_save_a_case_made_of_a_variant_group(self):
+        vg = P.add_variant_group(f"SODAS {_bc()}", 1.00, 1.80, 48)
+        d = ProductDialog(USER)
+        fill(d, "SODA MIX 12", "0")
+        d.type_case.click()
+        d.made_of.setCurrentIndex(2); d._on_made_of_changed()
+        c = d.f_case_variant_group_combo
+        c.setCurrentIndex(c.findData(vg)); d.f_case_qty2.setValue(12)
+        d._save()
+        self.assertEqual(d.result(), 1)
+        case = P.get_product_by_barcode(d.f_barcode[1].text())
+        self.assertEqual((case["case_variant_group_id"], case["case_qty"], case["cost"]), (vg, 12, 12.00))
+
+    def test_regular_item_with_an_also_add_case(self):
+        d = ProductDialog(USER)
+        fill(d, "JUICE 1L", "2.00")
+        d.t_add_case.setChecked(True)
+        d.addcase_panel.units.setValue(12); d.addcase_panel.name.setText("juice case"); d.addcase_panel.barcode.setText(_bc())
+        d._save()
+        self.assertEqual(d.result(), 1)
+        single = P.get_product_by_barcode(d.f_barcode[1].text())
+        self.assertEqual(P.get_pack_info(single["id"])["role"], "single_master")
+
+    def test_editing_a_linked_case_locks_the_type_but_not_the_whole_form(self):
+        out = P.save_product(None, dict(barcode=_bc(), name="WATER CASE", cost=12.0, selling_price=15.0, gct_applicable=1),
+                             {"kind": "add_single", "units": 12, "single_barcode": _bc(), "single_name": "WATER",
+                              "single_price_mode": "follow", "single_premium_pct": 0.0})
+        d = ProductDialog(USER, editing_id=out["id"])
+        self.assertTrue(d.type_case.isChecked())
+        self.assertFalse(d.type_case.isEnabled() or d.type_regular.isEnabled() or d.made_of.isEnabled())
+        self.assertEqual(d.made_of.currentData(), "single_new")
+        d = ProductDialog(USER, editing_id=out["created_id"])           # the single cut from it
+        self.assertTrue(d.type_regular.isChecked())
+        self.assertFalse(d.type_case.isEnabled() or d.t_add_case.isEnabled())
+
+    def test_a_single_with_cases_cannot_become_a_case(self):
+        single = P.add_product(_bc(), "MILK 1L", 2.0, 3.0)
+        P.save_product(single, {}, {"kind": "add_case", "units": 6, "case_barcode": _bc(), "case_name": "MILK 6",
+                                    "case_price_mode": "markup"})
+        d = ProductDialog(USER, editing_id=single)
+        self.assertTrue(d.type_regular.isChecked())
+        self.assertFalse(d.type_case.isEnabled())
+        self.assertTrue(d.t_add_case.isEnabled(), "it can still get another case")
+
+    def test_a_case_of_an_existing_single_cannot_be_remade_as_a_new_single(self):
+        single = P.add_product(_bc(), "COLA 330ML", 1.0, 1.8)
+        case = P.save_product(single, {}, {"kind": "add_case", "units": 24, "case_barcode": _bc(), "case_name": "COLA 24",
+                                           "case_price_mode": "markup"})["created_id"]
+        d = ProductDialog(USER, editing_id=case)
+        self.assertEqual(d.made_of.currentData(), "single_existing")
+        self.assertFalse(d.made_of.model().item(0).isEnabled())
+        self.assertTrue(d.made_of.model().item(1).isEnabled())
+
+
 if __name__ == "__main__":
     unittest.main()

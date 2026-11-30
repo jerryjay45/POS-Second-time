@@ -156,6 +156,30 @@ class ProductDialog(QDialog):
             l.setStyleSheet(f"color:{MUTED};font-size:10px;font-weight:700;letter-spacing:1px;")
             return l
 
+        # ── Type: Regular item | Case (and, for a case, what it is made of) ──
+        lay.addWidget(_section("Type"))
+        type_row = QHBoxLayout(); type_row.setSpacing(8)
+        self.type_regular = self._type_button("Regular item")
+        self.type_case = self._type_button("Case")
+        self.type_regular.setToolTip("An ordinary product: a single item, or an item that has cases")
+        self.type_case.setToolTip("A case (pack) made of singles")
+        self.type_regular.clicked.connect(lambda: self._on_type_clicked("regular"))
+        self.type_case.clicked.connect(lambda: self._on_type_clicked("case"))
+        self.made_of_lbl = self._flabel("Made of")
+        self.made_of = QComboBox(); self.made_of.setFixedHeight(34); self.made_of.setStyleSheet(self._combo_style())
+        self.made_of.addItem("A new single (this case is the master)", "single_new")
+        self.made_of.addItem("An existing single", "single_existing")
+        self.made_of.addItem("A variant group (a mixed case)", "group")
+        self.made_of.activated.connect(lambda _: self._on_made_of_changed())
+        type_row.addWidget(self.type_regular); type_row.addWidget(self.type_case)
+        type_row.addSpacing(12); type_row.addWidget(self.made_of_lbl); type_row.addWidget(self.made_of)
+        self.made_of.setMinimumWidth(330)
+        type_row.addStretch(1)
+        lay.addLayout(type_row)
+        self.type_regular.setChecked(True)
+        self.made_of_lbl.setVisible(False); self.made_of.setVisible(False)
+        lay.addSpacing(4)
+
         # ── Top split: Identity+Pricing (left) | Discounts+Flags (right) ─
         top_row = QHBoxLayout(); top_row.setSpacing(24)
         left_col  = QVBoxLayout(); left_col.setSpacing(8)
@@ -196,7 +220,8 @@ class ProductDialog(QDialog):
         self.f_group.currentIndexChanged.connect(self._calc_selling_price)
         self._populate_groups(); left_col.addWidget(self.f_group)
 
-        grp_row = QHBoxLayout(); grp_row.setSpacing(8)
+        self.group_box = QWidget(); self.group_box.setStyleSheet("background:transparent;")
+        grp_row = QHBoxLayout(self.group_box); grp_row.setSpacing(8); grp_row.setContentsMargins(0, 0, 0, 0)
         alias_col   = QVBoxLayout(); alias_col.setSpacing(4)
         variant_col = QVBoxLayout(); variant_col.setSpacing(4)
         alias_col.addWidget(self._flabel("Alias Group"))
@@ -207,7 +232,7 @@ class ProductDialog(QDialog):
         self.f_variant_group = SearchableGroupCombo("variant")
         variant_col.addWidget(self.f_variant_group)
         grp_row.addLayout(alias_col); grp_row.addLayout(variant_col)
-        left_col.addLayout(grp_row)
+        left_col.addWidget(self.group_box)
         left_col.addStretch()
 
         # ── Section 3: Discounts (right column) ───────────────────────
@@ -246,16 +271,18 @@ class ProductDialog(QDialog):
         right_col.addWidget(_section("Flags"))
         flags_row = QHBoxLayout(); flags_row.setSpacing(16)
         self.t_gct  = self._toggle("GCT Applicable", True)
-        self.t_case = self._toggle("Case Item")
-        self.t_case.setToolTip("This product is a case of a single product (or variant group) that already exists")
-        flags_row.addWidget(self.t_gct); flags_row.addWidget(self.t_case); flags_row.addStretch()
+        flags_row.addWidget(self.t_gct); flags_row.addStretch()
         right_col.addLayout(flags_row)
-        pack_row = QHBoxLayout(); pack_row.setSpacing(16)
+        # t_case ("made of an existing single / a variant group") and t_add_single ("made of a new
+        # single") are the dialog's internal state: the Type bar and "Made of" drive them and they
+        # are not shown. t_add_case is the one visible option, for a regular item.
+        self.t_case = self._toggle("Case Item")
         self.t_add_single = self._toggle("Add Single")
-        self.t_add_single.setToolTip("This product is a case: add the single that is cut from it")
-        self.t_add_case = self._toggle("Add Case")
-        self.t_add_case.setToolTip("This product is a single: add a case of it")
-        pack_row.addWidget(self.t_add_single); pack_row.addWidget(self.t_add_case); pack_row.addStretch()
+        self.t_add_case = self._toggle("Also add a case of this item")
+        self.t_add_case.setToolTip("Create a case made of this item (or, if it is in a variant group, "
+                                   "of the whole group) when you save")
+        pack_row = QHBoxLayout(); pack_row.setSpacing(16)
+        pack_row.addWidget(self.t_add_case); pack_row.addStretch()
         right_col.addLayout(pack_row)
         self.pack_note = QLabel(""); self.pack_note.setWordWrap(True)
         self.pack_note.setStyleSheet(f"color:{AMBER_TEXT_ON_LIGHT};font-size:11px;font-weight:600;")
@@ -280,7 +307,8 @@ class ProductDialog(QDialog):
         self.case_box.setStyleSheet(f"background:{AMBER_LIGHTEST};border:1px solid {AMBER};border-radius:6px;")
         cb_lay = QVBoxLayout(self.case_box); cb_lay.setContentsMargins(10,10,10,10); cb_lay.setSpacing(6)
 
-        cb_lay.addWidget(self._flabel("Case Mode"))
+        self.case_mode_lbl = self._flabel("Case Mode"); self.case_mode_lbl.setVisible(False)
+        cb_lay.addWidget(self.case_mode_lbl)
         mode_row = QHBoxLayout(); mode_row.setSpacing(16)
         # Styled as checkboxes (matching the rest of the app's checkbox
         # look — a real checkmark glyph, not just a flat color fill) but
@@ -291,6 +319,7 @@ class ProductDialog(QDialog):
         self.case_mode_variant = make_checkbox("Linked to a variant group", checked=False)
         for cb in (self.case_mode_linked, self.case_mode_variant):
             mode_row.addWidget(cb)
+            cb.setVisible(False)      # the Type bar's "Made of" picks the mode
         mode_row.addStretch()
         cb_lay.addLayout(mode_row)
         self.case_mode_linked.clicked.connect(lambda: self._select_case_mode(True))
@@ -616,6 +645,7 @@ class ProductDialog(QDialog):
         self.stock_reason.setCurrentIndex(0)
         self.stock_section.setVisible(not p["is_case"])
         self._apply_pack_role(p)
+        self._sync_type_ui()
 
     def _apply_pack_role(self, p: dict):
         """Show how this product sits in a case/single pair, and lock what must not be edited here."""
@@ -637,7 +667,7 @@ class ProductDialog(QDialog):
             self.pack_note.setText(f"Cases of this single: {cases}. Their prices follow it.")
             self.pack_note.setVisible(True)
             self.addcase_panel.show_existing(info["cases"])
-            self.t_add_single.setEnabled(False)
+            self.t_add_single.setEnabled(False); self.t_case.setEnabled(False)
             self.t_add_single.setToolTip("This single already has cases, so it can't become a case itself")
         elif role == "single_follower":
             c = info["case"]
@@ -905,6 +935,7 @@ class ProductDialog(QDialog):
         self._pair_case_product_id = None
         self.f_cost[1].setEnabled(True)
         self.f_alias_group.setEnabled(True); self.f_variant_group.setEnabled(True)
+        self._sync_type_ui()
 
     def _on_pkg_changed(self, which: str, state):
         """Case Item, Add Single and Add Case are three ways of describing a pair: at most one."""
@@ -926,10 +957,76 @@ class ProductDialog(QDialog):
         else:
             self.stock_section.setVisible(bool(self._editing_product_id))
         self._refresh_pkg_preview()
+        self._sync_type_ui()
         if bool(state) and which in ("single", "addcase"):
             # the panel sits below the fold at 720 px: bring it into view
             panel = self.single_panel if which == "single" else self.addcase_panel
             QTimer.singleShot(0, lambda: self._scroll.ensureWidgetVisible(panel, 0, 24))
+
+    # ── Type bar: Regular item | Case, and what a case is made of ─────────────
+
+    def _type_button(self, text: str) -> QPushButton:
+        b = QPushButton(text); b.setCheckable(True); b.setFixedHeight(34); b.setMinimumWidth(120)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setStyleSheet(
+            f"QPushButton{{background:{WHITE};color:{DARK_CARD};border:1.5px solid {BORDER};border-radius:17px;"
+            f"font-size:12px;font-weight:600;padding:0 16px;}}"
+            f"QPushButton:hover{{border-color:{AMBER};}}"
+            f"QPushButton:checked{{background:{AMBER};color:{DARK};border-color:{AMBER};font-weight:700;}}"
+            f"QPushButton:disabled{{color:{MUTED};background:#f2efe9;}}")
+        return b
+
+    def _is_case_type(self) -> bool:
+        return self.t_case.isChecked() or self.t_add_single.isChecked()
+
+    def _on_type_clicked(self, which: str):
+        if which == "regular":
+            if self.t_case.isChecked(): self.t_case.setChecked(False)
+            if self.t_add_single.isChecked(): self.t_add_single.setChecked(False)
+        else:
+            if self.t_add_case.isChecked(): self.t_add_case.setChecked(False)
+            if not self._is_case_type():
+                self._apply_made_of()
+                # a case can't be in an alias or variant group
+                self.f_alias_group.clear_value(); self.f_variant_group.clear_value()
+        self._sync_type_ui()
+
+    def _on_made_of_changed(self):
+        self._apply_made_of()
+        self._sync_type_ui()
+
+    def _apply_made_of(self):
+        """Turn the 'Made of' choice into the dialog's internal case state."""
+        key = self.made_of.currentData()
+        if key == "single_new":
+            self.t_add_single.setChecked(True)
+        else:
+            if self.t_add_single.isChecked(): self.t_add_single.setChecked(False)
+            self.t_case.setChecked(True)
+            self._select_case_mode(key == "single_existing")
+
+    def _sync_type_ui(self):
+        """Make the Type bar, 'Made of', and what a case hides agree with the dialog's state."""
+        if not hasattr(self, "type_case") or not hasattr(self, "single_panel"):
+            return
+        is_case = self._is_case_type()
+        locked = not self.t_case.isEnabled()            # a linked case / follower can't change type
+        for b, on in ((self.type_regular, not is_case), (self.type_case, is_case)):
+            b.blockSignals(True); b.setChecked(on); b.blockSignals(False)
+            b.setEnabled(not locked)
+        self.made_of_lbl.setVisible(is_case); self.made_of.setVisible(is_case)
+        if self.t_add_single.isChecked():
+            idx = 0
+        elif self.t_case.isChecked():
+            idx = 1 if self.case_mode_linked.isChecked() else 2
+        else:
+            idx = self.made_of.currentIndex()
+        self.made_of.blockSignals(True); self.made_of.setCurrentIndex(idx); self.made_of.blockSignals(False)
+        self.made_of.setEnabled(not locked)
+        self.made_of.model().item(0).setEnabled(self.t_add_single.isEnabled())   # a linked case can't be re-made
+        self.t_add_case.setVisible(not is_case)
+        self.group_box.setVisible(not is_case)
+        self.f_cost[0].setText("Cost of the whole case" if is_case else "Cost")
 
     def _current_cost_price(self) -> tuple[float, float]:
         try:
