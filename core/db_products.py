@@ -661,22 +661,26 @@ def get_products(search: str = "", group_id: int = None,
                  limit: int = 100, offset: int = 0,
                  exclude_cases: bool = False,
                  relevance: bool = False,
-                 names_only: bool = False) -> list[dict]:
+                 names_only: bool = False,
+                 any_order: bool = False) -> list[dict]:
     """relevance=True (only meaningful with `search`): products whose NAME
     STARTS WITH the search text come first, then the rest; each group is
     alphabetical. Default False keeps plain alphabetical order, so only
     callers that opt in (the cashier search) see different ordering.
 
-    names_only=True leaves barcodes out of the match (the cashier's Name mode)."""
+    names_only=True leaves barcodes out of the match (the cashier's Name mode).
+    any_order=True matches each typed word separately, so "cola 2l" finds
+    "COLA DIET 2L"; every word must still match."""
     q = _PRODUCT_SELECT + " WHERE 1=1"
     params: list = []
     if exclude_cases:
         q += " AND p.is_case = 0"
     with _conn() as con:
         if search:
-            frag, sp = _search_clause(con, search, names_only)
-            q += frag
-            params += sp
+            for term in (search.split() if any_order else [search]):
+                frag, sp = _search_clause(con, term, names_only)
+                q += frag
+                params += sp
         if group_id is not None:
             q += " AND p.group_id = ?"
             params.append(group_id)
@@ -713,25 +717,66 @@ def cashier_search(text: str, mode: str = "hybrid",
         if exact or mode == "code":
             return exact, []
     found = get_products(search=text, limit=limit, relevance=True,
-                         names_only=(mode == "name"))
-    _label_packs(found)
-    return None, found
+                         names_only=(mode == "name"), any_order=True)
+    describe_packs(found)
+    return None, _group_families(found)
 
 
-def _label_packs(products: list[dict]):
-    """Set p['pack_label']: 'CASE ×N' for a case, 'SINGLE' for a product that a case is
-    made of (itself, or its whole variant group), '' for a regular item."""
+def describe_packs(products: list[dict]):
+    """Add to each product:
+    pack_label  'CASE x24' for a case, 'SINGLE' for a product that a case is made of
+                (itself, or its whole variant group), '' for a regular item.
+                A plain 'x' so thermal printers can print it.
+    sell_stock  how many of THIS item can be sold. A linked case shares the single's
+                (or group's) stock, so it is that stock divided by the case size.
+    family      key shared by a single and its cases, or None."""
     with _conn() as con:
         for p in products:
+            p["sell_stock"] = p["effective_stock"]
+            p["family"] = None
             if p["is_case"]:
-                p["pack_label"] = f"CASE ×{p['case_qty']}" if p["case_qty"] else "CASE"
+                qty = p["case_qty"]
+                p["pack_label"] = f"CASE x{qty}" if qty else "CASE"
+                pool = None
+                if p["case_variant_group_id"]:
+                    p["family"] = ("group", p["case_variant_group_id"])
+                    pool = con.execute("SELECT stock FROM variant_groups WHERE id = ?",
+                                       (p["case_variant_group_id"],)).fetchone()
+                elif p["case_product_id"]:
+                    p["family"] = ("single", p["case_product_id"])
+                    pool = con.execute(
+                        "SELECT COALESCE(vg.stock, s.stock) AS stock FROM products s "
+                        "LEFT JOIN variant_groups vg ON vg.id = s.variant_group_id "
+                        "WHERE s.id = ?", (p["case_product_id"],)).fetchone()
+                if pool:
+                    p["sell_stock"] = max(0, int(pool["stock"])) // (qty or 1)
                 continue
-            has_case = con.execute(
-                "SELECT 1 FROM products WHERE is_case = 1 AND case_product_id = ? "
-                "UNION ALL "
-                "SELECT 1 FROM products WHERE is_case = 1 AND case_variant_group_id = ? LIMIT 1",
-                (p["id"], p["variant_group_id"])).fetchone()
-            p["pack_label"] = "SINGLE" if has_case else ""
+            p["pack_label"] = ""
+            if con.execute("SELECT 1 FROM products WHERE is_case = 1 AND case_product_id = ? LIMIT 1",
+                           (p["id"],)).fetchone():
+                p["family"] = ("single", p["id"])
+            elif p["variant_group_id"] and con.execute(
+                    "SELECT 1 FROM products WHERE is_case = 1 AND case_variant_group_id = ? LIMIT 1",
+                    (p["variant_group_id"],)).fetchone():
+                p["family"] = ("group", p["variant_group_id"])
+            if p["family"]:
+                p["pack_label"] = "SINGLE"
+
+
+def line_name(item: dict) -> str:
+    """A cart line's name as shown and printed, with its case/single mark."""
+    label = item.get("pack_label")
+    return f"{item['name']} [{label}]" if label else item["name"]
+
+
+def _group_families(products: list[dict]) -> list[dict]:
+    """Put each single next to its cases (singles first), where the first of them
+    appeared. Only reorders what the search found."""
+    families: dict = {}
+    for p in products:
+        families.setdefault(p["family"] or ("own", p["id"]), []).append(p)
+    return [p for members in families.values()
+            for p in sorted(members, key=lambda m: bool(m["is_case"]))]
 
 
 def get_product_by_barcode(barcode: str) -> dict | None:

@@ -62,14 +62,37 @@ class PackLabelTests(unittest.TestCase):
                       case_product_id=single)
         P.add_product("PK3", "JUICE BOTTLE", 1.0, 2.0)
         self.assertEqual(self.labels("juice"),
-                         {"PK1": "SINGLE", "PK2": "CASE ×24", "PK3": ""})
+                         {"PK1": "SINGLE", "PK2": "CASE x24", "PK3": ""})
 
     def test_case_of_a_whole_variant_group(self):
         group = P.add_variant_group("PUNCH", 1.0, 2.0)
         P.add_product("PK4", "PUNCH RED", 1.0, 2.0, variant_group_id=group)
         P.add_product("PK5", "PUNCH MIXED CASE", 10.0, 15.0, is_case=True, case_qty=12,
                       case_variant_group_id=group)
-        self.assertEqual(self.labels("punch"), {"PK4": "SINGLE", "PK5": "CASE ×12"})
+        self.assertEqual(self.labels("punch"), {"PK4": "SINGLE", "PK5": "CASE x12"})
+
+
+class SearchAndSelectTests(unittest.TestCase):
+
+    def test_words_in_any_order(self):
+        P.add_product("WO1", "SODA DIET 2L", 1.0, 2.0)
+        for text in ("soda 2l", "2l soda", "diet so"):
+            self.assertEqual([p["barcode"] for p in P.cashier_search(text, "name")[1]], ["WO1"])
+        self.assertEqual(P.cashier_search("soda 5l", "name")[1], [])
+
+    def test_case_sits_after_its_single_and_shares_stock(self):
+        single = P.add_product("FM1", "MALT ZED BOTTLE", 1.0, 2.0, stock=50)
+        P.add_product("FM2", "MALT MIDDLE", 1.0, 2.0, stock=3)
+        P.add_product("FM3", "MALT A CASE", 20.0, 30.0, is_case=True, case_qty=24,
+                      case_product_id=single)
+        found = P.cashier_search("malt", "name")[1]
+        self.assertEqual([p["barcode"] for p in found], ["FM1", "FM3", "FM2"])
+        self.assertEqual([p["sell_stock"] for p in found], [50, 2, 3])
+
+    def test_line_name(self):
+        self.assertEqual(P.line_name({"name": "COLA", "pack_label": "CASE x24"}),
+                         "COLA [CASE x24]")
+        self.assertEqual(P.line_name({"name": "BREAD"}), "BREAD")
 
 
 class CashierPrefsTests(unittest.TestCase):

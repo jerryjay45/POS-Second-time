@@ -7,6 +7,8 @@ Layout:
   Topbar | [F1-F8 sidebar] | [Center: qty+search, results list, cart table, bottom btns] | [Right: cart nav, last change, totals]
 """
 
+from html import escape
+
 from PyQt6.QtWidgets import (  # cashier_window
 
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -31,7 +33,8 @@ from core            import cashier_prefs
 from core.db_users    import open_session, add_session_sales, get_open_session
 from core.db_config   import get_quick_keys, gct_rate, get_bool
 from core.db_products import (get_product_by_barcode, get_product_by_id,
-                              cashier_search, SEARCH_MODES)
+                              cashier_search, SEARCH_MODES,
+                              describe_packs, line_name)
 from core.db_config   import get_quick_keys, gct_rate, get_business
 from PyQt6.QtCore import pyqtSignal
 
@@ -325,7 +328,7 @@ class CashierWindow(BaseWindow):
         self.results_list.setStyleSheet(f"""
             QListWidget{{background:{WHITE};color:{DARK_CARD};
             border:1px solid {BORDER};border-radius:8px;font-size:13px;}}
-            QListWidget::item{{padding:8px 14px;border-bottom:1px solid {BORDER_LIGHT};}}
+            QListWidget::item{{padding:0px;border-bottom:1px solid {BORDER_LIGHT};}}
             QListWidget::item:selected{{background:{AMBER};color:{DARK};}}
             QListWidget::item:hover{{background:{AMBER_LIGHTEST};}}
         """)
@@ -701,7 +704,18 @@ class CashierWindow(BaseWindow):
                 self._set_search_mode(self._prefs["return_mode"])
         self.search_input.setFocus()
 
+    def _dismiss_search(self):
+        """Esc: close the results and empty the box. Nothing was added, so the
+        quantity and search type stay as they are."""
+        self.search_input.clear()
+        self.results_list.setVisible(False)
+        self.match_lbl.setVisible(False)
+        self.match_lbl.clear()
+        self.search_input.setFocus()
+
     def _search_key_press(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self._dismiss_search(); return
         if event.key() == Qt.Key.Key_Up:
             self.qty_spinbox.setFocus(); self.qty_spinbox.selectAll(); return
         elif event.key() == Qt.Key.Key_Down:
@@ -711,7 +725,9 @@ class CashierWindow(BaseWindow):
         QLineEdit.keyPressEvent(self.search_input, event)
 
     def _results_key_press(self, event):
-        if event.key() == Qt.Key.Key_Down:
+        if event.key() == Qt.Key.Key_Escape:
+            self._dismiss_search()
+        elif event.key() == Qt.Key.Key_Down:
             cur = self.results_list.currentRow()
             if cur < self.results_list.count()-1:
                 self.results_list.setCurrentRow(cur+1)
@@ -787,13 +803,11 @@ class CashierWindow(BaseWindow):
             self.match_lbl.setStyleSheet(self._MATCH_LBL_NORMAL)
             self.match_lbl.setText(f'0 matches for "{q}"')
         else:
+            # Stock figures are only kept up to date when tracking is on.
+            from core.db_config import get_bool
+            show_stock = get_bool("stock_tracking", False)
             for p in results:
-                tag = "  [GCT]" if p["gct_applicable"] else "  [No GCT]"
-                pack = f"  [{p['pack_label']}]" if p.get("pack_label") else ""
-                item = QListWidgetItem(
-                    f"  {p['name']}{pack}  —  {format_currency(p['effective_selling_price'])}{tag}")
-                item.setData(Qt.ItemDataRole.UserRole, p)
-                self.results_list.addItem(item)
+                self._add_result_row(p, show_stock)
             n = len(results)
             if overflow:
                 # Deliberately loud (not the muted grey of the normal count) so a
@@ -808,6 +822,33 @@ class CashierWindow(BaseWindow):
                     f'{n} match{"es" if n != 1 else ""} for "{q}"')
         self.match_lbl.setVisible(True)
         self.results_list.setVisible(True)
+
+    def _add_result_row(self, p: dict, show_stock: bool):
+        """One search result: name, coloured case/single mark, price, GCT, stock.
+        The colours are solid so they stay readable on the amber selected row."""
+        text = escape(p["name"])
+        if p["pack_label"]:
+            colour = "#9a4d00" if p["is_case"] else "#5f5b55"
+            text += (f'&nbsp;&nbsp;<span style="background-color:{colour};color:white;'
+                     f'font-weight:bold;">&nbsp;{p["pack_label"]}&nbsp;</span>')
+        text += f'&nbsp;&nbsp;—&nbsp;&nbsp;{escape(format_currency(p["effective_selling_price"]))}'
+        text += "&nbsp;&nbsp;[GCT]" if p["gct_applicable"] else "&nbsp;&nbsp;[No GCT]"
+        if show_stock:
+            n = p["sell_stock"]
+            unit = (" case" if n == 1 else " cases") if p["is_case"] else ""
+            text += f"&nbsp;&nbsp;·&nbsp;&nbsp;Stock: {n}{unit}"
+
+        label = QLabel(text)
+        label.setTextFormat(Qt.TextFormat.RichText)
+        label.setContentsMargins(14, 0, 14, 0)
+        label.setStyleSheet(f"background:transparent;color:{DARK_CARD};font-size:13px;")
+        # Clicks must reach the list row underneath.
+        label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        item = QListWidgetItem()
+        item.setData(Qt.ItemDataRole.UserRole, p)
+        item.setSizeHint(QSize(0, 36))
+        self.results_list.addItem(item)
+        self.results_list.setItemWidget(item, label)
 
     def _add_from_results(self, item):
         p = item.data(Qt.ItemDataRole.UserRole)
@@ -856,7 +897,9 @@ class CashierWindow(BaseWindow):
                 self._apply_discount(item)
                 self._refresh_table(); self._update_totals(); return
 
+        describe_packs([product])      # also covers scans and quick keys
         item = {
+            "pack_label":       product["pack_label"],
             "id":               pid,
             "name":             product["name"],
             "qty":              qty,
@@ -1134,7 +1177,7 @@ class CashierWindow(BaseWindow):
             disc_t = round(disc * item["qty"], 2)
             dc     = AMBER_TABLE_TEXT if disc > 0 else "#767676"  # "#aaa" measured 2.3:1 on white, failed badly
 
-            self.cart_table.setItem(row, 0, cell(item["name"]))
+            self.cart_table.setItem(row, 0, cell(line_name(item)))
 
             # Inline qty spinbox
             qty_spin = QSpinBox()
