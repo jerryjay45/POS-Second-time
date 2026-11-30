@@ -42,6 +42,7 @@ from ui.supervisor.packaging_panels import AddSinglePanel, AddCasePanel, CasePri
 from core.db_config import get as cfg_get
 from config import DB_PRODUCTS
 from ui.shared.checkbox import make_checkbox
+from ui.shared.icons import chevron_png
 
 # AMBER_DARK (#BA7517) as text measured ~3.7:1 against white — under the
 # 4.5:1 WCAG floor for small text. Scoped locally rather than changing
@@ -405,7 +406,7 @@ class ProductDialog(QDialog):
         m2_left.addWidget(self._flabel("Variant Group"))
         m2_grp_row = QHBoxLayout(); m2_grp_row.setSpacing(6)
         self.f_case_variant_group_combo = QComboBox()
-        self.f_case_variant_group_combo.setStyleSheet(self._input_style())
+        self.f_case_variant_group_combo.setStyleSheet(self._combo_style())
         self.f_case_variant_group_combo.setMinimumHeight(32)
         self.f_case_variant_group_combo.currentIndexChanged.connect(self._on_case_variant_group_changed)
         m2_grp_row.addWidget(self.f_case_variant_group_combo, stretch=1)
@@ -435,9 +436,9 @@ class ProductDialog(QDialog):
         m2_left.addWidget(self.case_rule2)
         m2_left.addWidget(self._flabel("Discount"))
         self.f_case_disc_src = QComboBox(); self.f_case_disc_src.setMinimumHeight(32)
-        self.f_case_disc_src.setStyleSheet(self._input_style())
-        self.f_case_disc_src.addItem("Use the group's discount (follows the group)", "group")
+        self.f_case_disc_src.setStyleSheet(self._combo_style())
         self.f_case_disc_src.addItem("Custom discount (set in Discounts)", "custom")
+        self.f_case_disc_src.addItem("Use the group's discount (follows the group)", "group")
         self.f_case_disc_src.currentIndexChanged.connect(self._apply_case_discount_state)
         m2_left.addWidget(self.f_case_disc_src)
         m2_left.addStretch()
@@ -596,7 +597,7 @@ class ProductDialog(QDialog):
                 self.f_case_qty2.setValue(p.get("case_qty") or 1)
                 self.case_rule2.set_values(p.get("case_price_mode"), p.get("pack_discount_pct"), p.get("selling_price"))
                 self.f_case_disc_src.blockSignals(True)
-                self.f_case_disc_src.setCurrentIndex(0 if p.get("discount_follows_group") else 1)
+                self.f_case_disc_src.setCurrentIndex(1 if p.get("discount_follows_group") else 0)
                 self.f_case_disc_src.blockSignals(False)
                 self._populate_case_variant_group_combo(select_id=p.get("case_variant_group_id"))
                 self.f_group.setEnabled(True)
@@ -658,6 +659,9 @@ class ProductDialog(QDialog):
         self.stock_qty.setValue(1)
         self.stock_reason.setCurrentIndex(0)
         self.stock_section.setVisible(not p["is_case"])
+        if self._case_is_variant_mode():
+            # setting the Product Group above redraws the price from cost x its margin: put the case's own back
+            self._on_case_variant_group_changed()
         self._apply_case_discount_state()
         self._apply_pack_role(p)
         self._sync_type_ui()
@@ -804,6 +808,15 @@ class ProductDialog(QDialog):
         elif self.f_disc2.currentData() is not None:
             kwargs["inline_discount2_qty"] = None
             kwargs["inline_discount2_pct"] = None
+
+        if self._case_is_variant_mode() and not follow_group_discount:
+            none_set = all(kwargs.get(k) is None for k in (
+                "discount_level1_id", "discount_level2_id", "inline_discount1_qty", "inline_discount2_qty"))
+            if none_set:
+                # Custom with no discount: all-empty would mean "follow the group", so keep a 0 rule that
+                # says "the shop chose none" (a rule of 0 pieces / 0 % never discounts anything)
+                kwargs["inline_discount1_qty"] = 0
+                kwargs["inline_discount1_pct"] = 0.0
 
         # ── packaging: Add Single / Add Case / a pair that already exists ──
         packaging = None
@@ -963,7 +976,7 @@ class ProductDialog(QDialog):
         self.addcase_panel.clear(); self.addcase_panel.setVisible(False)
         self.case_rule.set_values("markup", None, 0.0)
         self.case_rule2.set_values("markup", None, 0.0)
-        self.f_case_disc_src.blockSignals(True); self.f_case_disc_src.setCurrentIndex(0)
+        self.f_case_disc_src.blockSignals(True); self.f_case_disc_src.setCurrentIndex(0)   # Custom
         self.f_case_disc_src.blockSignals(False)
         self.pack_note.setVisible(False)
         self._follower = False
@@ -1343,7 +1356,7 @@ class ProductDialog(QDialog):
         for w in (self.f_disc1, self.f_disc2, self.f_disc1_qty, self.f_disc1_pct, self.f_disc2_qty, self.f_disc2_pct):
             w.setEnabled(not follow)
         self.f_case_disc_src.setToolTip(
-            "Custom with no discount chosen means no discount of its own, so the case follows the group.")
+            "Custom: this case has its own discount (or none). Group: it follows the group's discount.")
 
     def _create_variant_group_inline(self):
         dlg = QDialog(self); dlg.setWindowTitle("New Variant Group")
@@ -1498,8 +1511,8 @@ class ProductDialog(QDialog):
             f"QComboBox{{background:{WHITE};color:{DARK_CARD};border:1px solid {BORDER};"
             f"border-radius:7px;padding:0 10px;font-size:12px;font-weight:400;}}"
             f"QComboBox:focus{{border-color:{AMBER};}}"
-            f"QComboBox::drop-down{{border:none;width:20px;}}"
-            f"QComboBox::down-arrow{{width:10px;height:10px;}}"
+            f"QComboBox::drop-down{{border:none;width:24px;}}"
+            f"QComboBox::down-arrow{{image:url({chevron_png(MUTED)});width:12px;height:12px;}}"
             f"QComboBox QAbstractItemView{{background:{WHITE};color:{DARK_CARD};"
             f"border:1px solid {BORDER};outline:none;"
             f"selection-background-color:{AMBER};selection-color:{DARK};}}"

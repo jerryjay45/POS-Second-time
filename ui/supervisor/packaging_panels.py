@@ -27,6 +27,7 @@ from ui.shared.theme import (
     AMBER, AMBER_DARK, AMBER_LIGHTEST, DARK, DARK_CARD, WHITE, BORDER, MUTED, LABEL_TEXT, GREEN, RED,
 )
 from utils.currency import format_currency
+from ui.shared.icons import chevron_png
 
 _INPUT = (
     f"QLineEdit,QSpinBox,QDoubleSpinBox{{background:{WHITE};color:{DARK_CARD};border:1px solid {BORDER};"
@@ -37,7 +38,8 @@ _INPUT = (
 _COMBO = (
     f"QComboBox{{background:{WHITE};color:{DARK_CARD};border:1px solid {BORDER};border-radius:7px;"
     f"padding:0 10px;font-size:12px;}}QComboBox:focus{{border-color:{AMBER};}}"
-    f"QComboBox::drop-down{{border:none;width:20px;}}"
+    f"QComboBox::drop-down{{border:none;width:24px;}}"
+    f"QComboBox::down-arrow{{image:url({chevron_png(MUTED)});width:12px;height:12px;}}"
     f"QComboBox QAbstractItemView{{background:{WHITE};color:{DARK_CARD};border:1px solid {BORDER};"
     f"selection-background-color:{AMBER};selection-color:{DARK};}}"
 )
