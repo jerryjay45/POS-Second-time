@@ -3,11 +3,11 @@ ui/cashier/search_settings_dialog.py
 The gear button's window: one cashier's own search settings.
 """
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox,
+    QButtonGroup, QDialog, QFrame, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
 )
 
 from core.db_products import SEARCH_MODES
-from ui.shared.theme import AMBER, AMBER_DARK, DARK, DARK_CARD, WHITE, BORDER
+from ui.shared.theme import AMBER, AMBER_DARK, DARK, DARK_CARD, WHITE, BORDER, MUTED
 
 
 class SearchSettingsDialog(QDialog):
@@ -17,20 +17,28 @@ class SearchSettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Cashier Settings")
         self.setModal(True)
-        self.setFixedWidth(360)
-        self.setStyleSheet(f"""
-            QDialog{{background:{WHITE};}}
-            QLabel{{color:{DARK_CARD};font-size:12px;}}
-            QComboBox{{background:white;color:{DARK_CARD};border:1px solid {BORDER};
-                       border-radius:6px;padding:4px 8px;font-size:12px;min-height:24px;}}
-            QComboBox QAbstractItemView{{background:white;color:{DARK_CARD};}}
+        self.setFixedWidth(400)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        # The white background is painted by this frame, which covers the whole
+        # window, so it does not depend on the desktop theme's dialog colour.
+        body = QFrame()
+        body.setObjectName("body")
+        body.setStyleSheet(f"""
+            QFrame#body{{background:{WHITE};}}
+            QLabel{{background:transparent;color:{DARK_CARD};font-size:12px;}}
+            QLabel:disabled{{color:{MUTED};}}
             QPushButton{{background:white;color:{DARK_CARD};border:1px solid {BORDER};
-                         border-radius:15px;padding:0 18px;min-height:30px;font-weight:600;}}
+                         border-radius:15px;padding:0 12px;min-height:30px;font-weight:600;}}
+            QPushButton:checked{{background:{AMBER};color:{DARK};border:1px solid {AMBER_DARK};}}
+            QPushButton:disabled{{background:white;color:{MUTED};border:1px solid {BORDER};}}
             QPushButton#save{{background:{AMBER};color:{DARK};border:none;}}
             QPushButton#save:hover{{background:{AMBER_DARK};}}
         """)
+        outer.addWidget(body)
 
-        lay = QVBoxLayout(self)
+        lay = QVBoxLayout(body)
         lay.setContentsMargins(20, 18, 20, 18)
         lay.setSpacing(8)
 
@@ -39,21 +47,16 @@ class SearchSettingsDialog(QDialog):
         lay.addWidget(title)
 
         lay.addWidget(QLabel("After an item is added from the search box:"))
-        self.after_box = QComboBox()
-        self.after_box.addItem("Keep the last search type", "keep")
-        self.after_box.addItem("Switch back", "return")
-        self.after_box.setCurrentIndex(self.after_box.findData(prefs["after_add"]))
-        lay.addWidget(self.after_box)
+        self.after_group, _ = self._choices(
+            lay, [("keep", "Keep last type"), ("return", "Switch back")],
+            prefs["after_add"])
 
         self.return_lbl = QLabel("Switch back to:")
         lay.addWidget(self.return_lbl)
-        self.return_box = QComboBox()
-        for mode in SEARCH_MODES:
-            self.return_box.addItem(mode.title(), mode)
-        self.return_box.setCurrentIndex(self.return_box.findData(prefs["return_mode"]))
-        lay.addWidget(self.return_box)
+        self.return_group, self._return_btns = self._choices(
+            lay, [(m, m.title()) for m in SEARCH_MODES], prefs["return_mode"])
 
-        self.after_box.currentIndexChanged.connect(self._sync)
+        self.after_group.buttonClicked.connect(self._sync)
         self._sync()
 
         row = QHBoxLayout()
@@ -69,11 +72,29 @@ class SearchSettingsDialog(QDialog):
         lay.addSpacing(8)
         lay.addLayout(row)
 
-    def _sync(self):
-        returning = self.after_box.currentData() == "return"
+    def _choices(self, lay, options, current):
+        """A row of buttons where exactly one is selected: all choices stay visible."""
+        row = QHBoxLayout()
+        group = QButtonGroup(self)
+        buttons = []
+        for value, text in options:
+            btn = QPushButton(text)
+            btn.setCheckable(True)
+            btn.setAutoDefault(False)
+            btn.setProperty("value", value)
+            btn.setChecked(value == current)
+            group.addButton(btn)
+            row.addWidget(btn)
+            buttons.append(btn)
+        lay.addLayout(row)
+        return group, buttons
+
+    def _sync(self, *_):
+        returning = self.after_group.checkedButton().property("value") == "return"
         self.return_lbl.setEnabled(returning)
-        self.return_box.setEnabled(returning)
+        for btn in self._return_btns:
+            btn.setEnabled(returning)
 
     def values(self) -> dict:
-        return {"after_add": self.after_box.currentData(),
-                "return_mode": self.return_box.currentData()}
+        return {"after_add": self.after_group.checkedButton().property("value"),
+                "return_mode": self.return_group.checkedButton().property("value")}
