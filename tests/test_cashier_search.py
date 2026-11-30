@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import init_all_databases                            # noqa: E402
 init_all_databases()
-from core import db_products as P                              # noqa: E402
+from core import db_products as P, cashier_prefs as CP         # noqa: E402
 
 
 class CashierSearchTests(unittest.TestCase):
@@ -49,6 +49,28 @@ class CashierSearchTests(unittest.TestCase):
     def test_hybrid_searches_barcodes_and_names(self):
         self.assertEqual(self.search("7501", "hybrid"), (None, ["750100", "750101", "AB1"]))
         self.assertEqual(self.search("cola", "hybrid"), (None, ["750100", "750101"]))
+
+
+class CashierPrefsTests(unittest.TestCase):
+
+    def test_defaults(self):
+        self.assertEqual(CP.load(900), {"search_mode": "hybrid", "after_add": "keep",
+                                        "return_mode": "hybrid"})
+
+    def test_each_cashier_has_their_own(self):
+        CP.save(901, search_mode="name")
+        self.assertEqual(CP.load(901)["search_mode"], "name")
+        self.assertEqual(CP.load(902)["search_mode"], "hybrid")
+
+    def test_starting_mode(self):
+        CP.save(903, search_mode="name")
+        self.assertEqual(CP.starting_mode(CP.load(903)), "name")
+        CP.save(903, after_add="return", return_mode="code")
+        self.assertEqual(CP.starting_mode(CP.load(903)), "code")
+
+    def test_bad_value_is_refused(self):
+        with self.assertRaises(ValueError):
+            CP.save(904, search_mode="nope")
 
 
 if __name__ == "__main__":

@@ -14,18 +14,20 @@ from PyQt6.QtWidgets import (  # cashier_window
     QHeaderView, QAbstractItemView, QListWidget, QListWidgetItem,
     QSpinBox, QMessageBox, QDialog,
 )
-from PyQt6.QtCore import Qt, QTimer, QDateTime, QSize, QSettings
+from PyQt6.QtCore import Qt, QTimer, QDateTime, QSize
 from PyQt6.QtGui  import QColor, QKeySequence, QShortcut
 
 from ui.base_window   import BaseWindow
+from ui.cashier.search_settings_dialog import SearchSettingsDialog
 from utils.currency   import format_currency
 from ui.shared.icons  import draw_icon
 from ui.shared.theme  import (
     AMBER, AMBER_DARK, AMBER_LIGHT, AMBER_LIGHTEST, AMBER_BG,
-    DARK, DARK_2, DARK_3, DARK_4, DARK_CARD,
+    DARK, DARK_2, DARK_3, DARK_4, DARK_CARD, symbol_font,
     WARM_WHITE, WHITE, BORDER, BORDER_LIGHT, MUTED, LABEL_TEXT,
     RED, RED_LIGHT, GREEN,
 )
+from core            import cashier_prefs
 from core.db_users    import open_session, add_session_sales, get_open_session
 from core.db_config   import get_quick_keys, gct_rate, get_bool
 from core.db_products import (get_product_by_barcode, get_product_by_id,
@@ -72,10 +74,9 @@ class CashierWindow(BaseWindow):
         self._disc_rules   = self._load_discount_rules()
         self._last_txn_id  = None
 
-        # Remembered on this till only (QSettings is per machine, not in the
-        # shared config database), so one till's choice never flips another's.
-        mode = str(QSettings("POS", "Cashier").value("search_mode", "hybrid"))
-        self._search_mode = mode if mode in SEARCH_MODES else "hybrid"
+        # This cashier's own search settings (see core/cashier_prefs.py).
+        self._prefs       = cashier_prefs.load(user["id"])
+        self._search_mode = cashier_prefs.starting_mode(self._prefs)
 
         # Manager-controlled feature flags (read once at login)
         from core.db_config import get_bool, get_int
@@ -171,7 +172,38 @@ class CashierWindow(BaseWindow):
         """)
         logout.clicked.connect(self._handle_logout)
 
+        # One button showing the search type; each press moves to the next.
+        # NoFocus keeps the scanner's keystrokes going to the search box.
+        self._mode_btn = QPushButton()
+        self._mode_btn.setFixedSize(130, 30)
+        self._mode_btn.setToolTip("Search type. Press Insert to change it.")
+        self._mode_btn.clicked.connect(self._next_search_mode)
+
+        gear = QPushButton("\u2699")
+        gear.setFont(symbol_font())
+        gear.setFixedSize(30, 30)
+        gear.setToolTip("Cashier settings")
+        gear.clicked.connect(self._open_search_settings)
+
+        for btn, size in ((self._mode_btn, 12), (gear, 17)):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            # padding:0 so no inherited padding can clip the text.
+            btn.setStyleSheet(f"""
+                QPushButton{{background:{DARK};color:white;border:2px solid {AMBER};
+                border-radius:15px;padding:0;font-size:{size}px;font-weight:600;}}
+                QPushButton:hover{{background:{DARK_4};}}
+            """)
+
+        # A shortcut works whichever box or list has the keyboard.
+        QShortcut(QKeySequence(Qt.Key.Key_Insert), self).activated.connect(
+            self._next_search_mode)
+
         lay.addWidget(left)
+        lay.addSpacing(20)
+        lay.addWidget(self._mode_btn)
+        lay.addSpacing(6)
+        lay.addWidget(gear)
         lay.addStretch()
         lay.addWidget(self._clock_lbl)
         lay.addStretch()
@@ -273,25 +305,6 @@ class CashierWindow(BaseWindow):
         input_lay.addWidget(self.qty_spinbox)
         input_lay.addWidget(self.search_input, stretch=1)
 
-        # One button showing the search type; each press moves to the next.
-        # NoFocus keeps the scanner's keystrokes going to the search box.
-        self._mode_btn = QPushButton()
-        self._mode_btn.setFixedSize(110, 34)
-        self._mode_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._mode_btn.setToolTip("Search type. Press Insert to change it.")
-        # padding:0 so no inherited padding can clip the word.
-        self._mode_btn.setStyleSheet(f"""
-            QPushButton{{background:white;color:{DARK_CARD};
-            border:2px solid {AMBER};border-radius:17px;padding:0;
-            font-size:12px;font-weight:600;}}
-            QPushButton:hover{{background:{AMBER_LIGHTEST};}}
-        """)
-        self._mode_btn.clicked.connect(self._next_search_mode)
-        input_lay.addWidget(self._mode_btn)
-        # A shortcut works whichever box or list has the keyboard.
-        QShortcut(QKeySequence(Qt.Key.Key_Insert), self).activated.connect(
-            self._next_search_mode)
         self._apply_search_mode()
         input_lay.addWidget(checkout_btn)
         lay.addWidget(input_bar)
@@ -663,7 +676,7 @@ class CashierWindow(BaseWindow):
         return f"{self._SEARCH_HINTS[self._search_mode]}  ·  ↵ on empty = Checkout"
 
     def _apply_search_mode(self):
-        self._mode_btn.setText(self._search_mode.title())
+        self._mode_btn.setText(f"Search: {self._search_mode.title()}")
         self.search_input.setPlaceholderText(self._search_hint())
 
     def _next_search_mode(self):
@@ -672,11 +685,20 @@ class CashierWindow(BaseWindow):
 
     def _set_search_mode(self, mode: str):
         self._search_mode = mode
-        QSettings("POS", "Cashier").setValue("search_mode", mode)
+        cashier_prefs.save(self.user["id"], search_mode=mode)
         self._apply_search_mode()
         # Results from the previous mode no longer apply; typed text stays.
         self.results_list.setVisible(False)
         self.match_lbl.setVisible(False)
+        self.search_input.setFocus()
+
+    def _open_search_settings(self):
+        dlg = SearchSettingsDialog(self._prefs, self.user["full_name"], parent=self)
+        if dlg.exec():
+            cashier_prefs.save(self.user["id"], **dlg.values())
+            self._prefs = cashier_prefs.load(self.user["id"])
+            if self._prefs["after_add"] == "return":
+                self._set_search_mode(self._prefs["return_mode"])
         self.search_input.setFocus()
 
     def _search_key_press(self, event):
@@ -792,6 +814,10 @@ class CashierWindow(BaseWindow):
             self._clear_search()
 
     def _clear_search(self):
+        """Reset the search area. Only called once an item has been added."""
+        if self._prefs["after_add"] == "return":
+            self._search_mode = self._prefs["return_mode"]
+            self._apply_search_mode()
         self.search_input.clear()
         self.qty_spinbox.setValue(1)
         self.results_list.setVisible(False)
