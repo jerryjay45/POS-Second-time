@@ -26,8 +26,14 @@ from core.db_config import get_int
 from core.db_users import get_user_by_id
 
 
+def _stock_text(stock: int, threshold: int) -> str:
+    if stock < 0:          return f"{stock} Over"      # oversold
+    if stock == 0:         return "Out"
+    return f"{stock} ⚠" if stock <= threshold else str(stock)
+
+
 def _stock_color(stock: int, threshold: int) -> str:
-    if stock == 0:         return RED
+    if stock <= 0:         return RED
     if stock <= threshold: return AMBER_TEXT_ON_LIGHT
     return GREEN
 
@@ -663,8 +669,8 @@ class StockTab(QWidget):
             self.pool_table.setItem(row, 0, name_item)
 
             stock = g.get("stock", 0)
-            color = RED if stock == 0 else (AMBER_TEXT_ON_LIGHT if stock <= self._threshold else GREEN)
-            label = "Out" if stock == 0 else (f"{stock} ⚠" if stock <= self._threshold else str(stock))
+            color = _stock_color(stock, self._threshold)
+            label = _stock_text(stock, self._threshold)
             si = QTableWidgetItem(label)
             si.setForeground(QColor(color)); si.setTextAlignment(C)
             f = QFont(); f.setBold(True); si.setFont(f)
@@ -768,7 +774,7 @@ class StockTab(QWidget):
 
             stock = p.get("effective_stock", p.get("stock", 0))
             color = _stock_color(stock, self._threshold)
-            label = "Out" if stock == 0 else (f"{stock} ⚠" if stock <= self._threshold else str(stock))
+            label = _stock_text(stock, self._threshold)
             si = QTableWidgetItem(label)
             si.setForeground(QColor(color)); si.setTextAlignment(C)
             f = QFont(); f.setBold(True); si.setFont(f)

@@ -1174,10 +1174,12 @@ class ProductDialog(QDialog):
             return
         parent = get_product_by_id(parent_id)
         stock = parent["stock"] if parent else 0
-        cases_avail = stock // qty
-        remainder   = stock % qty
+        cases_avail = max(0, stock) // qty
+        remainder   = max(0, stock) % qty
         txt = (f"Parent stock: {stock} unit{'s' if stock != 1 else ''}  →  "
                f"~{cases_avail} case{'s' if cases_avail != 1 else ''} available")
+        if stock < 0:
+            txt += f"  (oversold by {-stock})"
         if remainder:
             txt += f"  (+{remainder} loose unit{'s' if remainder != 1 else ''})"
         self.case_stock_lbl.setText(txt)

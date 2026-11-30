@@ -34,7 +34,8 @@ from core.db_users    import open_session, add_session_sales, get_open_session
 from core.db_config   import get_quick_keys, gct_rate, get_bool
 from core.db_products import (get_product_by_barcode, get_product_by_id,
                               cashier_search, SEARCH_MODES,
-                              describe_packs, line_name)
+                              describe_packs, line_name,
+                              stock_words)
 from core.db_config   import get_quick_keys, gct_rate, get_business
 from PyQt6.QtCore import pyqtSignal
 
@@ -834,9 +835,7 @@ class CashierWindow(BaseWindow):
         text += f'&nbsp;&nbsp;—&nbsp;&nbsp;{escape(format_currency(p["effective_selling_price"]))}'
         text += "&nbsp;&nbsp;[GCT]" if p["gct_applicable"] else "&nbsp;&nbsp;[No GCT]"
         if show_stock:
-            n = p["sell_stock"]
-            unit = (" case" if n == 1 else " cases") if p["is_case"] else ""
-            text += f"&nbsp;&nbsp;·&nbsp;&nbsp;Stock: {n}{unit}"
+            text += f"&nbsp;&nbsp;·&nbsp;&nbsp;Stock: {stock_words(p)}"
 
         label = QLabel(text)
         label.setTextFormat(Qt.TextFormat.RichText)
@@ -928,10 +927,7 @@ class CashierWindow(BaseWindow):
             # cases the shared stock makes, not the case row's own stock.
             stock = product["sell_stock"]
             if stock <= self._low_stock_threshold:
-                unit = ""
-                if product["is_case"]:
-                    unit = " case" if stock == 1 else " cases"
-                self._show_low_stock_banner(line_name(product), f"{stock}{unit}")
+                self._show_low_stock_banner(line_name(product), stock_words(product))
 
     def _show_low_stock_banner(self, name: str, stock: str):
         """Brief warning banner when a product is low on stock."""
@@ -948,7 +944,7 @@ class CashierWindow(BaseWindow):
         banner.setFixedSize(320, 48)
         bl = QHBoxLayout(banner)
         bl.setContentsMargins(14, 0, 14, 0)
-        lbl = QLabel(f"⚠  Low stock: {name}  ({stock} remaining)")
+        lbl = QLabel(f"⚠  Low stock: {name}  ({stock})")
         lbl.setStyleSheet("color:white;font-size:11px;font-weight:600;background:transparent;")
         bl.addWidget(lbl)
         # y=100 clears both the 44px topbar and the 50px search/checkout

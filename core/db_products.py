@@ -600,19 +600,13 @@ def delete_variant_group(group_id: int):
 
 def adjust_variant_group_stock(group_id: int, delta: int,
                                reason: str = "Restock", adjusted_by: int = None):
-    """Adjust shared stock on a variant group. Clamps at 0 on removal.
+    """Adjust shared stock on a variant group. Stock may go negative (oversold).
     Logged in stock_adjustments via variant_group_id."""
     with _conn() as con:
-        if delta < 0:
-            con.execute(
-                "UPDATE variant_groups SET stock = MAX(0, stock + ?) WHERE id = ?",
-                (delta, group_id)
-            )
-        else:
-            con.execute(
-                "UPDATE variant_groups SET stock = stock + ? WHERE id = ?",
-                (delta, group_id)
-            )
+        con.execute(
+            "UPDATE variant_groups SET stock = stock + ? WHERE id = ?",
+            (delta, group_id)
+        )
         con.execute(
             """INSERT INTO stock_adjustments (variant_group_id, qty_change, reason, adjusted_by)
                VALUES (?, ?, ?, ?)""",
@@ -749,7 +743,7 @@ def describe_packs(products: list[dict]):
                         "LEFT JOIN variant_groups vg ON vg.id = s.variant_group_id "
                         "WHERE s.id = ?", (p["case_product_id"],)).fetchone()
                 if pool:
-                    p["sell_stock"] = max(0, int(pool["stock"])) // (qty or 1)
+                    p["sell_stock"] = int(pool["stock"]) // (qty or 1)   # < 0: oversold
                 continue
             p["pack_label"] = ""
             if con.execute("SELECT 1 FROM products WHERE is_case = 1 AND case_product_id = ? LIMIT 1",
@@ -767,6 +761,15 @@ def line_name(item: dict) -> str:
     """A cart line's name as shown and printed, with its case/single mark."""
     label = item.get("pack_label")
     return f"{item['name']} [{label}]" if label else item["name"]
+
+
+def stock_words(p: dict) -> str:
+    """Stock as the cashier reads it. Needs describe_packs() first. An oversold case
+    just says so: a negative number of whole cases would mislead."""
+    n = p["sell_stock"]
+    if p["is_case"]:
+        return "oversold" if n < 0 else f"{n} case{'' if n == 1 else 's'}"
+    return f"{n} (oversold)" if n < 0 else str(n)
 
 
 def _group_families(products: list[dict]) -> list[dict]:
@@ -1062,7 +1065,7 @@ def _apply_join_group(con, now, join: dict, out: dict) -> list[dict]:
                   updated_at = datetime('now', 'localtime') WHERE id = ?""",
         (None if mode == "markup" else mode, pct, mode, cp.money(typed), case["id"]))
     own = con.execute("SELECT stock FROM products WHERE id = ?", (now["id"],)).fetchone()["stock"] or 0
-    if join["gkind"] == "variant" and own > 0:
+    if join["gkind"] == "variant" and own != 0:
         con.execute("UPDATE variant_groups SET stock = stock + ? WHERE id = ?", (own, join["gid"]))
         con.execute("UPDATE products SET stock = 0 WHERE id = ?", (now["id"],))
         con.execute("INSERT INTO stock_adjustments (product_id, qty_change, reason) VALUES (?, ?, ?)",
@@ -1243,7 +1246,7 @@ def save_product(product_id: int | None, fields: dict, packaging: dict | None = 
                 "group_id": now["group_id"], "gct_applicable": now["gct_applicable"], "stock": moved,
             })
             con.execute("UPDATE products SET case_product_id = ?, stock = 0 WHERE id = ?", (single_id, product_id))
-            if before and (before["stock"] or 0) > 0:
+            if before and (before["stock"] or 0) != 0:
                 out["moved_stock"] = moved
                 con.execute("INSERT INTO stock_adjustments (product_id, qty_change, reason) VALUES (?, ?, ?)",
                             (product_id, -(before["stock"]), "Converted to a case"))
@@ -1412,13 +1415,11 @@ def _move_single_stock(con, single_id: int, delta: int, reason: str):
     (and is logged against the group); otherwise it is the single's own stock."""
     g = con.execute("SELECT variant_group_id FROM products WHERE id = ?", (single_id,)).fetchone()
     if g and g["variant_group_id"]:
-        expr = "MAX(0, stock + ?)" if delta < 0 else "stock + ?"
-        con.execute(f"UPDATE variant_groups SET stock = {expr} WHERE id = ?", (delta, g["variant_group_id"]))
+        con.execute("UPDATE variant_groups SET stock = stock + ? WHERE id = ?", (delta, g["variant_group_id"]))
         con.execute("INSERT INTO stock_adjustments (variant_group_id, qty_change, reason) VALUES (?, ?, ?)",
                     (g["variant_group_id"], delta, reason))
     else:
-        expr = "MAX(0, stock + ?)" if delta < 0 else "stock + ?"
-        con.execute(f"UPDATE products SET stock = {expr} WHERE id = ?", (delta, single_id))
+        con.execute("UPDATE products SET stock = stock + ? WHERE id = ?", (delta, single_id))
 
 
 def _decrement_stock_on(con, product_id: int, qty: int):
@@ -1436,7 +1437,7 @@ def _decrement_stock_on(con, product_id: int, qty: int):
     if p["is_case"] and p["case_variant_group_id"]:
         units = (p["case_qty"] or 1) * qty
         con.execute(
-            "UPDATE variant_groups SET stock = MAX(0, stock - ?) WHERE id = ?",
+            "UPDATE variant_groups SET stock = stock - ? WHERE id = ?",
             (units, p["case_variant_group_id"])
         )
         con.execute(
@@ -1449,7 +1450,7 @@ def _decrement_stock_on(con, product_id: int, qty: int):
         _move_single_stock(con, p["case_product_id"], -units, "Sale")
     elif p["variant_group_id"]:
         con.execute(
-            "UPDATE variant_groups SET stock = MAX(0, stock - ?) WHERE id = ?",
+            "UPDATE variant_groups SET stock = stock - ? WHERE id = ?",
             (qty, p["variant_group_id"])
         )
         con.execute(
@@ -1460,13 +1461,14 @@ def _decrement_stock_on(con, product_id: int, qty: int):
     else:
         # Standalone or alias-group member — own stock
         con.execute(
-            "UPDATE products SET stock = MAX(0, stock - ?) WHERE id = ?",
+            "UPDATE products SET stock = stock - ? WHERE id = ?",
             (qty, product_id)
         )
 
 
 def decrement_stock(product_id: int, qty: int):
-    """Decrement stock for a sale. Clamps at 0."""
+    """Decrement stock for a sale. May go negative: that records an oversale, and
+    keeps a later refund or delivery balanced."""
     with _conn() as con:
         _decrement_stock_on(con, product_id, qty)
         con.commit()
@@ -1570,16 +1572,10 @@ def adjust_stock(product_id: int, qty_change: int,
             adjust_variant_group_stock(p["variant_group_id"], qty_change, reason, adjusted_by)
             return
 
-        if qty_change < 0:
-            con.execute(
-                "UPDATE products SET stock = MAX(0, stock + ?) WHERE id = ?",
-                (qty_change, product_id)
-            )
-        else:
-            con.execute(
-                "UPDATE products SET stock = stock + ? WHERE id = ?",
-                (qty_change, product_id)
-            )
+        con.execute(
+            "UPDATE products SET stock = stock + ? WHERE id = ?",
+            (qty_change, product_id)
+        )
         con.execute(
             """INSERT INTO stock_adjustments (product_id, qty_change, reason, adjusted_by)
                VALUES (?, ?, ?, ?)""",
@@ -1635,7 +1631,7 @@ def _low_stock_where(threshold: int, search: str, out_only: bool) -> tuple[str, 
     where  = "p.is_case = 0 AND p.variant_group_id IS NULL AND "
     params: list = []
     if out_only:
-        where += "p.stock = 0"
+        where += "p.stock <= 0"
     else:
         where += "p.stock <= ?"; params.append(threshold)
     if search:
@@ -1654,7 +1650,7 @@ def get_low_stock_products(threshold: int = 5, search: str = "",
     limit/offset — page the result in SQL. Leave limit=None only when you really
                    need every row: a catalog where stock isn't tracked yet has
                    EVERY product at 0, i.e. tens of thousands of rows.
-    out_only   — only products with stock exactly 0 (threshold is ignored)."""
+    out_only   — only products at 0 or oversold (threshold is ignored)."""
     where, params = _low_stock_where(threshold, search, out_only)
     q = ("SELECT p.*, g.name AS group_name FROM products p "
          "LEFT JOIN groups g ON g.id = p.group_id "
@@ -1674,12 +1670,12 @@ def count_low_stock_products(threshold: int = 5, search: str = "",
 
 def low_stock_summary(threshold: int = 5, name_limit: int = 4) -> dict:
     """What the Stock tab's alert banner needs, without loading every row:
-    total low (incl. out), how many are out (stock == 0), how many are merely
+    total low (incl. out), how many are out (stock <= 0), how many are merely
     low (0 < stock <= threshold), and the first few names (lowest stock first)."""
     where, params = _low_stock_where(threshold, "", False)
     with _conn() as con:
         total, out, warn = con.execute(
-            f"SELECT COUNT(*), COALESCE(SUM(p.stock = 0), 0), "
+            f"SELECT COUNT(*), COALESCE(SUM(p.stock <= 0), 0), "
             f"COALESCE(SUM(p.stock > 0), 0) FROM products p WHERE {where}", params
         ).fetchone()
         names = [r[0] for r in con.execute(

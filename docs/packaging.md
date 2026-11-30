@@ -68,7 +68,8 @@ cost and price.
 - Barcodes stay unique across both products; a duplicate saves nothing.
 
 ## Stock is one pool, kept on the single
-Selling a case takes `case_qty` off the single's stock, whichever side is the master. Turning an
+Selling a case takes `case_qty` off the single's stock, whichever side is the master. Stock may go negative
+(oversold) on sales and removals; nothing floors it at 0, so refunds and deliveries balance. Turning an
 existing product that has stock into a case moves its stock into the single (cases x units) and
 logs both movements in `stock_adjustments`.
 
