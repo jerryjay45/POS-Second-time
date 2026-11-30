@@ -917,6 +917,95 @@ def _effective_unit(con, product_id: int) -> tuple[float, float]:
     return (r["cost"], r["price"]) if r else (0.0, 0.0)
 
 
+def _group_row(con, fields: dict):
+    """(kind, id, row) of the alias or variant group `fields` puts a product in."""
+    vid, aid = fields.get("variant_group_id"), fields.get("alias_group_id")
+    if bool(vid) == bool(aid):
+        raise ValueError("Pick one alias group or one variant group.")
+    if vid:
+        g = con.execute("SELECT id, name, cost, selling_price, stock FROM variant_groups WHERE id = ?",
+                        (vid,)).fetchone()
+        kind = "variant"
+    else:
+        g = con.execute("SELECT id, name, cost, selling_price, 0 AS stock FROM alias_groups WHERE id = ?",
+                        (aid,)).fetchone()
+        kind = "alias"
+    if not g:
+        raise ValueError("That group no longer exists.")
+    return kind, g["id"], g
+
+
+def _check_join_group(con, before, fields: dict, packaging: dict) -> dict:
+    """Validate 'a single cut from a case joins a group' and return what the takeover needs."""
+    from core import case_pricing as cp
+    if not before:
+        raise ValueError("Only an existing single can join a group this way.")
+    if before["is_case"]:
+        raise ValueError("A case can't be in an alias or variant group.")
+    case = con.execute(
+        "SELECT * FROM products WHERE is_case = 1 AND case_product_id = ? AND case_master = 'case'",
+        (before["id"],)).fetchone()
+    if not case:
+        raise ValueError(f"{before['name']} doesn't follow a case, so there is nothing to hand over.")
+    gkind, gid, grp = _group_row(con, fields)
+    mode, pct = cp.check_case_mode(packaging.get("case_price_mode") or "markup", packaging.get("pack_discount_pct"))
+    typed = float(packaging.get("case_price") or 0.0)
+    if mode == "manual" and typed <= 0:
+        raise ValueError("Enter the case's price.")
+    if not (grp["cost"] and grp["cost"] > 0):
+        raise ValueError(f"The group {grp['name']} has no cost yet, so it can't price the case. "
+                         "Set the group's cost first.")
+    return {"case": case, "gkind": gkind, "gid": gid, "group": grp, "mode": mode, "pct": pct, "typed": typed}
+
+
+def _apply_join_group(con, now, join: dict, out: dict) -> list[dict]:
+    """The single `now` has just been put in its group: hand the case over to the group, move a
+    variant group's stock, and re-price the case from the group."""
+    from core import case_pricing as cp
+    case, mode, pct, typed = join["case"], join["mode"], join["pct"], join["typed"]
+    con.execute(
+        """UPDATE products SET case_master = NULL, case_price_mode = ?, pack_discount_pct = ?,
+                  single_price_mode = NULL, single_premium_pct = NULL,
+                  selling_price = CASE WHEN ? = 'manual' THEN ? ELSE selling_price END,
+                  updated_at = datetime('now', 'localtime') WHERE id = ?""",
+        (None if mode == "markup" else mode, pct, mode, cp.money(typed), case["id"]))
+    own = con.execute("SELECT stock FROM products WHERE id = ?", (now["id"],)).fetchone()["stock"] or 0
+    if join["gkind"] == "variant" and own > 0:
+        con.execute("UPDATE variant_groups SET stock = stock + ? WHERE id = ?", (own, join["gid"]))
+        con.execute("UPDATE products SET stock = 0 WHERE id = ?", (now["id"],))
+        con.execute("INSERT INTO stock_adjustments (product_id, qty_change, reason) VALUES (?, ?, ?)",
+                    (now["id"], -own, "Joined a variant group"))
+        con.execute("INSERT INTO stock_adjustments (variant_group_id, qty_change, reason) VALUES (?, ?, ?)",
+                    (join["gid"], own, f"{now['name']} joined the group"))
+        out["moved_stock"] = own
+    ucost, uprice = _effective_unit(con, now["id"])
+    fresh = con.execute(f"SELECT {_CASE_COLS} FROM products WHERE id = ?", (case["id"],)).fetchone()
+    return [{"id": fresh["id"], "name": fresh["name"]}] if _reprice_case(con, fresh, ucost, uprice) else []
+
+
+def preview_join_group(single_id: int, fields: dict, packaging: dict | None = None) -> dict:
+    """What 'the group takes over' would change, without changing anything — for the confirmation.
+    `fields` carries the chosen alias_group_id or variant_group_id. Returns
+    {'single', 'group', 'group_kind', 'case': {name, qty, old_cost, old_price, new_cost, new_price},
+     'moved_stock', 'group_stock_before', 'group_stock_after'}; raises ValueError for a refused join."""
+    from core import case_pricing as cp
+    packaging = packaging or {}
+    with _conn() as con:
+        before = con.execute("SELECT * FROM products WHERE id = ?", (single_id,)).fetchone()
+        j = _check_join_group(con, before, fields, packaging)
+        case, grp = j["case"], j["group"]
+        cost, price = cp.price_case(case["cost"], j["typed"], grp["cost"], grp["selling_price"],
+                                    case["case_qty"] or 1, j["mode"], j["pct"], _case_profit_pct())
+        if j["mode"] == "manual":
+            price = cp.money(j["typed"])
+        moved = (before["stock"] or 0) if j["gkind"] == "variant" else 0
+        return {"single": before["name"], "group": grp["name"], "group_kind": j["gkind"],
+                "case": {"name": case["name"], "qty": case["case_qty"], "old_cost": case["cost"],
+                         "old_price": case["selling_price"], "new_cost": cost, "new_price": price},
+                "moved_stock": moved, "group_stock_before": grp["stock"] or 0,
+                "group_stock_after": (grp["stock"] or 0) + moved}
+
+
 def save_product(product_id: int | None, fields: dict, packaging: dict | None = None) -> dict:
     """Add (product_id None) or edit a product, and apply `packaging`, in ONE transaction: either
     everything is saved or nothing is. `fields` are product columns (barcode, name, cost,
@@ -931,6 +1020,15 @@ def save_product(product_id: int | None, fields: dict, packaging: dict | None = 
                            'case_price_mode' ('markup'|'pack_discount'|'manual'), 'pack_discount_pct',
                            'case_price'}
           this product is a single; a new case of it is created.
+      {'kind': 'add_group_case', 'variant_group_id', 'units', 'case_barcode', 'case_name',
+                                 'case_price_mode', 'pack_discount_pct', 'case_price'}
+          a case of a whole variant group (a mixed case): its cost and price come from the group and
+          selling it takes units off the group's shared stock. This product is saved as it is.
+      {'kind': 'join_group', 'case_price_mode', 'pack_discount_pct', 'case_price'}
+          this product is a single cut from a case and `fields` puts it in an alias or variant group:
+          the GROUP takes over as master. The case stops following the single's case-side price and is
+          priced from the group by the given case mode; a variant group also takes over the single's
+          own stock. (See preview_join_group for what changes.)
       {'kind': 'unlink'}   this product, a case, stops being linked; both stay as ordinary products.
       {'kind': 'pair_edit', 'single_price'}   editing a case that already has its single: when the
           single's price is 'manual', `single_price` is its new typed price (the cost follows the case).
@@ -1000,8 +1098,32 @@ def save_product(product_id: int | None, fields: dict, packaging: dict | None = 
             if fields.get("is_case"):
                 raise ValueError("A case can't have a case of its own.")
 
+        join = None
+        if kind == "join_group":
+            join = _check_join_group(con, before, fields, packaging)
+
+        elif kind == "add_group_case":
+            units = cp.check_units(packaging.get("units"))
+            cmode, pdisc = cp.check_case_mode(packaging.get("case_price_mode"), packaging.get("pack_discount_pct"))
+            cbar = (packaging.get("case_barcode") or "").strip().upper()
+            cname = (packaging.get("case_name") or "").strip().upper()
+            gid = packaging.get("variant_group_id")
+            grp = con.execute("SELECT cost, selling_price FROM variant_groups WHERE id = ?", (gid,)).fetchone() \
+                if gid else None
+            if not grp:
+                raise ValueError("Pick the variant group the case is made of.")
+            if not cbar or not cname:
+                raise ValueError("Enter the case's barcode and name.")
+            if cmode == "manual" and not (packaging.get("case_price") or 0) > 0:
+                raise ValueError("Enter the case's price.")
+            if before and before["is_case"]:
+                raise ValueError("This product is a case, so a case can't be added to it.")
+            if fields.get("is_case"):
+                raise ValueError("A case can't have a case of its own.")
+
         # a single that follows a case can't be put in an alias or variant group (one master only)
-        if before and not before["is_case"] and (fields.get("alias_group_id") or fields.get("variant_group_id")):
+        if kind != "join_group" and before and not before["is_case"] \
+                and (fields.get("alias_group_id") or fields.get("variant_group_id")):
             follows = con.execute(
                 "SELECT name FROM products WHERE is_case = 1 AND case_product_id = ? AND case_master = 'case'",
                 (product_id,)).fetchone()
@@ -1051,6 +1173,24 @@ def save_product(product_id: int | None, fields: dict, packaging: dict | None = 
                 "is_case": 1, "case_qty": units, "case_product_id": product_id,
                 "case_price_mode": None if cmode == "markup" else cmode, "pack_discount_pct": pdisc,
             })
+
+        # ── Add group case: a case of a whole variant group ──
+        elif kind == "add_group_case":
+            typed = float(packaging.get("case_price") or 0.0)
+            cost, price = cp.price_case(0.0, typed, grp["cost"], grp["selling_price"], units, cmode, pdisc,
+                                        _case_profit_pct())
+            if cmode == "manual":
+                price = typed
+            out["created_id"] = _insert_row(con, {
+                "barcode": cbar, "name": cname, "cost": cost, "selling_price": price,
+                "group_id": now["group_id"], "gct_applicable": now["gct_applicable"],
+                "is_case": 1, "case_qty": units, "case_variant_group_id": gid,
+                "case_price_mode": None if cmode == "markup" else cmode, "pack_discount_pct": pdisc,
+            })
+
+        # ── Join group: the group takes over as master of a single that followed a case ──
+        elif kind == "join_group":
+            out["cases"] = _apply_join_group(con, now, join, out)
 
         # ── keep everything that follows this product in step ──
         elif now["is_case"] and now["case_product_id"] and kind != "unlink":

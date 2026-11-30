@@ -38,7 +38,7 @@ from core.db_products import (
     save_product, get_pack_info,
 )
 from core import case_pricing as cp
-from ui.supervisor.packaging_panels import AddSinglePanel, AddCasePanel, CasePriceRule
+from ui.supervisor.packaging_panels import AddSinglePanel, AddCasePanel, CasePriceRule, JoinGroupDialog
 from core.db_config import get as cfg_get
 from config import DB_PRODUCTS
 from ui.shared.checkbox import make_checkbox
@@ -262,6 +262,7 @@ class ProductDialog(QDialog):
         self.pack_note.setVisible(False)
         right_col.addWidget(self.pack_note)
         # Case Item / Add Single / Add Case are three ways of describing a pair: pick at most one.
+        self.f_variant_group.selectionChanged.connect(lambda *_: self._refresh_pkg_preview())
         self.t_case.stateChanged.connect(lambda st: self._on_pkg_changed("case", st))
         self.t_add_single.stateChanged.connect(lambda st: self._on_pkg_changed("single", st))
         self.t_add_case.stateChanged.connect(lambda st: self._on_pkg_changed("addcase", st))
@@ -643,13 +644,13 @@ class ProductDialog(QDialog):
             how = ("its own price" if c["single_price_mode"] == "manual" else
                    f"the case price ÷ {c['case_qty']}" + (f" + {c['single_premium_pct']:g}%" if c["single_premium_pct"] else ""))
             self.pack_note.setText(f"Single of {c['name']} (×{c['case_qty']}). Cost follows the case; price is {how}. "
-                                   "Change it on the case.")
+                                   "Change it on the case. Pick an alias or variant group below to hand control "
+                                   "to the group instead.")
             self.pack_note.setVisible(True)
             self._follower = True
             self.f_cost[1].setEnabled(False)
             for cb in (self.t_case, self.t_add_single, self.t_add_case):
                 cb.setEnabled(False)
-            self.f_alias_group.setEnabled(False); self.f_variant_group.setEnabled(False)
         elif role == "case_of_single":
             self.t_add_single.setEnabled(False); self.t_add_case.setEnabled(False)
 
@@ -755,8 +756,18 @@ class ProductDialog(QDialog):
             packaging = self.addcase_panel.packaging()
         if self._follower:
             # a single cut from a case: cost and price come from the case, not from this form
-            for k in ("cost", "selling_price", "alias_group_id", "variant_group_id"):
+            for k in ("cost", "selling_price"):
                 kwargs.pop(k, None)
+            if alias_group_id or variant_group_id:
+                # picking a group hands control to it: show what changes and ask first
+                dlg = JoinGroupDialog(self._editing_product_id,
+                                      {"alias_group_id": alias_group_id, "variant_group_id": variant_group_id}, self)
+                if dlg.exec() != QDialog.DialogCode.Accepted:
+                    return
+                packaging = dlg.packaging()
+            else:
+                for k in ("alias_group_id", "variant_group_id"):
+                    kwargs.pop(k, None)
 
         try:
             old = get_product_by_id(self._editing_product_id) if self._editing_product_id else None
@@ -772,9 +783,13 @@ class ProductDialog(QDialog):
                 extra = f"\nIts single '{packaging['single_name'].strip().upper()}' was created."
                 if res["moved_stock"]:
                     extra += f"\n{res['moved_stock']} units of stock moved to the single."
-            elif packaging and packaging["kind"] == "add_case":
+            elif packaging and packaging["kind"] in ("add_case", "add_group_case"):
                 extra = f"\nIts case '{packaging['case_name'].strip().upper()}' was created."
-            n = len(res["cases"])
+            elif packaging and packaging["kind"] == "join_group":
+                extra = "\nThe group took over as master and the case was repriced from it."
+                if res["moved_stock"]:
+                    extra += f"\n{res['moved_stock']} units of stock moved into the group."
+            n = len(res["cases"]) if not (packaging and packaging["kind"] == "join_group") else 0
             if n:
                 QMessageBox.information(
                     self, "Case Prices Updated",
@@ -904,8 +919,8 @@ class ProductDialog(QDialog):
         if single:
             # a case can't be in an alias or variant group
             self.f_alias_group.clear_value(); self.f_variant_group.clear_value()
-        self.f_alias_group.setEnabled(not single and not self._follower)
-        self.f_variant_group.setEnabled(not single and not self._follower)
+        self.f_alias_group.setEnabled(not single)
+        self.f_variant_group.setEnabled(not single)
         if single or self.t_case.isChecked():
             self.stock_section.setVisible(False)
         else:
@@ -923,9 +938,17 @@ class ProductDialog(QDialog):
             return 0.0, 0.0
         return cost, self._get_selling_price(cost, self.f_group.currentData())
 
+    def _refresh_pkg_group(self):
+        """Offer 'a mixed case of the whole group' in Add Case when this product is in a variant group."""
+        if not hasattr(self, "addcase_panel"):
+            return
+        gid = self.f_variant_group.selected_id()
+        self.addcase_panel.set_group(get_variant_group_by_id(gid) if gid else None)
+
     def _refresh_pkg_preview(self):
         if not hasattr(self, "single_panel"):
             return
+        self._refresh_pkg_group()
         cost, price = self._current_cost_price()
         self.single_panel.update_preview(cost, price)
         if self._editing_product_id and self._pair_role == "single_master":

@@ -368,5 +368,114 @@ class VariantGroupMembers(unittest.TestCase):
             P.save_product(single, dict(variant_group_id=vg))
 
 
+class GroupTakesOver(unittest.TestCase):
+    """A single cut from a case joins an alias/variant group: the group becomes the master."""
+
+    def _follower(self, stock=0):
+        out = P.save_product(None, case_fields(), add_single_spec())
+        case, single = out["id"], out["created_id"]
+        if stock:
+            P.adjust_stock(single, stock, "Restock")
+        return case, single
+
+    def _vgroup(self, cost=1.25, price=2.00, stock=10):
+        return P.add_variant_group(f"GRP {_bc()}", cost, price, stock)
+
+    def test_preview_shows_what_changes_and_changes_nothing(self):
+        case, single = self._follower(stock=48)
+        vg = self._vgroup()
+        pv = P.preview_join_group(single, dict(variant_group_id=vg))
+        self.assertEqual((pv["case"]["old_cost"], pv["case"]["old_price"]), (24.00, 30.00))
+        self.assertEqual((pv["case"]["new_cost"], pv["case"]["new_price"]), (30.00, 33.00))
+        self.assertEqual((pv["moved_stock"], pv["group_stock_before"], pv["group_stock_after"]), (48, 10, 58))
+        self.assertEqual(row(case)["case_master"], "case")
+        self.assertIsNone(row(single)["variant_group_id"])
+
+    def test_variant_group_takes_over_price_and_stock(self):
+        case, single = self._follower(stock=48)
+        vg = self._vgroup()
+        out = P.save_product(single, dict(variant_group_id=vg), {"kind": "join_group"})
+        self.assertEqual(out["moved_stock"], 48)
+        c = row(case)
+        self.assertIsNone(c["case_master"])
+        self.assertIsNone(c["single_price_mode"])
+        self.assertEqual((c["cost"], c["selling_price"]), (30.00, 33.00))
+        self.assertEqual(row(single)["variant_group_id"], vg)
+        self.assertEqual(P.get_variant_group_by_id(vg)["stock"], 58)
+        self.assertEqual(row(single)["stock"], 0)
+        # and the group now drives the case
+        P.update_variant_group(vg, cost=1.50)
+        self.assertEqual(row(case)["cost"], 36.00)
+        # selling the case takes the group's stock
+        P.decrement_stock(case, 1)
+        self.assertEqual(P.get_variant_group_by_id(vg)["stock"], 34)
+
+    def test_the_case_can_take_a_pack_discount_or_a_typed_price_from_the_group(self):
+        case, single = self._follower()
+        vg = self._vgroup()
+        P.save_product(single, dict(variant_group_id=vg),
+                       {"kind": "join_group", "case_price_mode": "pack_discount", "pack_discount_pct": 5.0})
+        self.assertEqual(row(case)["selling_price"], 45.60)
+        case2, single2 = self._follower()
+        P.save_product(single2, dict(variant_group_id=vg),
+                       {"kind": "join_group", "case_price_mode": "manual", "case_price": 39.99})
+        self.assertEqual((row(case2)["cost"], row(case2)["selling_price"]), (30.00, 39.99))
+
+    def test_an_alias_group_takes_over_price_but_stock_stays_on_the_single(self):
+        if not hasattr(P, "add_alias_group"):
+            self.skipTest("no add_alias_group")
+        case, single = self._follower(stock=48)
+        ag = P.add_alias_group(f"AL {_bc()}", 1.25, 2.00)
+        out = P.save_product(single, dict(alias_group_id=ag), {"kind": "join_group"})
+        self.assertEqual(out["moved_stock"], 0)
+        self.assertEqual(row(single)["stock"], 48)
+        self.assertEqual((row(case)["cost"], row(case)["selling_price"]), (30.00, 33.00))
+
+    def test_refused_joins_change_nothing(self):
+        case, single = self._follower(stock=5)
+        empty = self._vgroup(cost=0.0, price=0.0)
+        with self.assertRaisesRegex(ValueError, "no cost yet"):
+            P.save_product(single, dict(variant_group_id=empty), {"kind": "join_group"})
+        vg = self._vgroup()
+        with self.assertRaisesRegex(ValueError, "Enter the case's price"):
+            P.save_product(single, dict(variant_group_id=vg), {"kind": "join_group", "case_price_mode": "manual"})
+        with self.assertRaisesRegex(ValueError, "nothing to hand over"):
+            P.save_product(product("PLAIN"), dict(variant_group_id=vg), {"kind": "join_group"})
+        self.assertEqual(row(case)["case_master"], "case")
+        self.assertIsNone(row(single)["variant_group_id"])
+        self.assertEqual(row(single)["stock"], 5)
+
+
+class CaseOfAVariantGroup(unittest.TestCase):
+    """Add Case with a variant group as the parent (a mixed case)."""
+
+    def test_a_group_case_is_priced_from_the_group_and_sells_the_groups_stock(self):
+        vg = P.add_variant_group(f"MIX {_bc()}", 1.00, 1.80, 100)
+        m = product("ORANGE", variant_group_id=vg)
+        out = P.save_product(m, {}, {"kind": "add_group_case", "variant_group_id": vg, "units": 12,
+                                     "case_barcode": _bc(), "case_name": "MIXED 12",
+                                     "case_price_mode": "pack_discount", "pack_discount_pct": 10.0})
+        c = row(out["created_id"])
+        self.assertEqual((c["case_variant_group_id"], c["case_product_id"], c["case_qty"]), (vg, None, 12))
+        self.assertEqual((c["cost"], c["selling_price"]), (12.00, 19.44))        # 1.80 x 12 x 0.90
+        P.update_variant_group(vg, cost=2.00, selling_price=3.00)
+        self.assertEqual((row(c["id"])["cost"], row(c["id"])["selling_price"]), (24.00, 32.40))
+        P.decrement_stock(c["id"], 2)
+        self.assertEqual(P.get_variant_group_by_id(vg)["stock"], 76)
+
+    def test_needs_a_real_group_and_a_barcode_and_saves_nothing_otherwise(self):
+        vg = P.add_variant_group(f"MIX {_bc()}", 1.00, 1.80, 0)
+        m = product("GRAPE", variant_group_id=vg)
+        with self.assertRaisesRegex(ValueError, "variant group"):
+            P.save_product(m, {}, {"kind": "add_group_case", "units": 6, "case_barcode": _bc(), "case_name": "X"})
+        with self.assertRaisesRegex(ValueError, "barcode and name"):
+            P.save_product(m, {}, {"kind": "add_group_case", "variant_group_id": vg, "units": 6})
+        dup = row(m)["barcode"]
+        with self.assertRaises(ValueError):
+            P.save_product(m, dict(name="GRAPE 2"), {"kind": "add_group_case", "variant_group_id": vg, "units": 6,
+                                                      "case_barcode": dup, "case_name": "X"})
+        self.assertEqual(row(m)["name"], "GRAPE")
+
+
 if __name__ == "__main__":
     unittest.main()

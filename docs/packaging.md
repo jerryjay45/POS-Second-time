@@ -76,7 +76,19 @@ logs both movements in `stock_adjustments`.
 - **Add Case** works on a variant-group member: the case is priced from the group's cost and price
   (not the member's own columns), and follows the group when either changes.
 - **Add Single** is refused for a member (a case can't be in a group). Take it out of the group first.
-- A single cut from a case can't be put in an alias or variant group.
+- A single cut from a case **can** join an alias or variant group, but only by handing control over
+  (`save_product` kind `join_group`): the **group becomes the master**.
+  - the case stops following the single's case-side price: `case_master` -> NULL, the single's
+    `single_price_mode` / `single_premium_pct` -> NULL, and the case takes a case mode of the person's
+    choice (`markup` by default, `pack_discount`, or `manual`), priced from the group's cost and price;
+  - a **variant** group also takes over the single's own stock (it moves into the group's pool, both
+    movements logged); an alias group leaves stock on the single;
+  - refused if the group has no cost yet or the product doesn't follow a case;
+  - `preview_join_group()` returns the before/after for the confirmation without changing anything.
+  Any other save that puts a case-follower in a group is refused.
+- **A case of a whole variant group** (a mixed case) is made with `add_group_case`: `is_case` = 1,
+  `case_variant_group_id` = the group, `case_product_id` NULL. The group is the master (cost x units,
+  then the case price mode); selling it takes `case_qty x cases` off the group's shared stock.
 - Stock: a member has no stock of its own, so selling or refunding a case of a member moves the
   **group's** shared stock by `case_qty x cases`, logged against the group in `stock_adjustments`.
 

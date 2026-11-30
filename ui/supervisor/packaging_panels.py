@@ -9,6 +9,8 @@ ui/supervisor/packaging_panels.py — the two packaging panels of the Add / Edit
                    priced (markup, pack discount, or a price you type).
   CasePriceRule    the case price-mode picker, shared by AddCasePanel and the dialog's existing
                    "Case Item" panel.
+  JoinGroupDialog  the confirmation when a single cut from a case is put in an alias / variant
+                   group: the group takes over as master, and this shows what changes first.
 
 The panels only collect input and show a live preview. The rules and the database work are in
 core/case_pricing.py and core/db_products.save_product, which check everything again on save.
@@ -16,11 +18,11 @@ core/case_pricing.py and core/db_products.save_product, which check everything a
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QComboBox, QSpinBox, QDoubleSpinBox,
+    QComboBox, QSpinBox, QDoubleSpinBox, QDialog,
 )
 
 from core import case_pricing as cp
-from core.db_products import generate_barcode
+from core.db_products import generate_barcode, preview_join_group
 from ui.shared.theme import (
     AMBER, AMBER_DARK, AMBER_LIGHTEST, DARK, DARK_CARD, WHITE, BORDER, MUTED, LABEL_TEXT, GREEN, RED,
 )
@@ -325,6 +327,15 @@ class AddCasePanel(QFrame):
         row.addLayout(col, stretch=3)
         lay.addLayout(row)
 
+        # shown only when this product is in a variant group: a case of THIS product, or a mixed
+        # case of the whole group (priced from the group, selling it takes the group's shared stock)
+        self.of_lbl = _label("Case of")
+        self.of_combo = QComboBox(); self.of_combo.setFixedHeight(32); self.of_combo.setStyleSheet(_COMBO)
+        self.of_combo.addItem("This product only", "product")
+        self.of_lbl.setVisible(False); self.of_combo.setVisible(False)
+        lay.addWidget(self.of_lbl); lay.addWidget(self.of_combo)
+        self._group = None
+
         lay.addWidget(_label("Case's barcode"))
         self.barcode = QLineEdit(); self.barcode.setFixedHeight(32); self.barcode.setStyleSheet(_INPUT)
         self.barcode.setPlaceholderText("Scan the case's barcode, or Generate one"); _upper(self.barcode)
@@ -347,9 +358,36 @@ class AddCasePanel(QFrame):
         self._price = 0.0
         self.units.valueChanged.connect(lambda _: self._refresh())
         self.rule.changed.connect(self._refresh)
+        self.of_combo.currentIndexChanged.connect(lambda _: self._refresh())
+
+    def of_group(self) -> bool:
+        return self.of_combo.currentData() == "group"
+
+    def set_group(self, group: dict | None):
+        """The variant group this product is in (None = not in one): offers the mixed-case choice."""
+        gid = group["id"] if group else None
+        if gid == (self._group or {}).get("id"):
+            self._group = group
+            return
+        self._group = group
+        self.of_combo.blockSignals(True)
+        while self.of_combo.count() > 1:
+            self.of_combo.removeItem(1)
+        if group:
+            self.of_combo.addItem(f"All of {group['name']} (a mixed case, uses the group's shared stock)", "group")
+        self.of_combo.setCurrentIndex(0)
+        self.of_combo.blockSignals(False)
+        self.of_lbl.setVisible(bool(group)); self.of_combo.setVisible(bool(group))
+        self._refresh()
+
+    def _unit(self) -> tuple[float, float]:
+        if self.of_group() and self._group:
+            return float(self._group["cost"] or 0.0), float(self._group["selling_price"] or 0.0)
+        return self._cost, self._price
 
     def _refresh(self):
         v = self.rule.values()
+        ucost, uprice = self._unit()
         try:
             mode, pct = cp.check_case_mode(v["case_price_mode"], v["pack_discount_pct"])
         except ValueError:
@@ -360,16 +398,17 @@ class AddCasePanel(QFrame):
         except (ValueError, TypeError):
             profit = 0.10
         n = self.units.value()
-        cost, price = cp.price_case(0.0, v["case_price"], self._cost, self._price, n, mode, pct, profit)
+        cost, price = cp.price_case(0.0, v["case_price"], ucost, uprice, n, mode, pct, profit)
         if mode == "manual":
             price = v["case_price"]
-        if self._cost > 0:
-            save = cp.savings(self._price, n, price)
+        if ucost > 0:
+            save = cp.savings(uprice, n, price)
             tail = (f"  ·  saves {format_currency(save)} against {n} singles" if save > 0 else
                     f"  ·  {format_currency(-save)} MORE than {n} singles" if save < 0 else "")
             self.preview.setText(f"The case: cost {format_currency(cost)}  ·  price {format_currency(price)}{tail}")
         else:
-            self.preview.setText("Enter the single's cost above to see the case's cost and price.")
+            self.preview.setText("Set the group's cost to see the case's cost and price." if self.of_group() else
+                                 "Enter the single's cost above to see the case's cost and price.")
         self.changed.emit()
 
     def update_preview(self, single_cost: float, single_price: float):
@@ -385,8 +424,62 @@ class AddCasePanel(QFrame):
     def clear(self):
         self.units.setValue(24); self.name.clear(); self.barcode.clear()
         self.rule.set_values("markup", None, 0.0)
+        self.set_group(None)
         self.show_existing([])
 
     def packaging(self) -> dict:
-        return {"kind": "add_case", "units": self.units.value(), "case_name": self.name.text(),
+        spec = {"kind": "add_case", "units": self.units.value(), "case_name": self.name.text(),
                 "case_barcode": self.barcode.text(), **self.rule.values()}
+        if self.of_group() and self._group:
+            spec.update(kind="add_group_case", variant_group_id=self._group["id"])
+        return spec
+
+
+# ── a single cut from a case joins a group: the group takes over ──────────
+
+class JoinGroupDialog(QDialog):
+    """Confirmation for 'the group takes over as master'. Shows, before anything is saved, how the
+    case will be priced from the group and what happens to the single's stock."""
+
+    def __init__(self, single_id: int, fields: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Hand control to the group")
+        self.setMinimumWidth(460)
+        self._single_id, self._fields = single_id, fields
+        lay = QVBoxLayout(self); lay.setSpacing(8)
+        self.info = QLabel(""); self.info.setWordWrap(True); self.info.setObjectName("join_info")
+        lay.addWidget(self.info)
+        lay.addWidget(_label("How the case is priced from the group"))
+        self.rule = CasePriceRule(); lay.addWidget(self.rule)
+        row = QHBoxLayout(); row.addStretch()
+        cancel = QPushButton("Cancel"); self.ok = QPushButton("Hand over to the group")
+        for b in (cancel, self.ok):
+            b.setFixedHeight(32); b.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ok.setStyleSheet(f"QPushButton{{background:{AMBER};color:{DARK};border:none;border-radius:7px;"
+                              f"font-weight:700;padding:0 14px;}}QPushButton:disabled{{background:#e8e2d6;color:{MUTED};}}")
+        cancel.clicked.connect(self.reject); self.ok.clicked.connect(self.accept)
+        row.addWidget(cancel); row.addWidget(self.ok)
+        lay.addLayout(row)
+        self.rule.changed.connect(self._refresh)
+        self._refresh()
+
+    def packaging(self) -> dict:
+        return {"kind": "join_group", **self.rule.values()}
+
+    def _refresh(self):
+        try:
+            pv = preview_join_group(self._single_id, self._fields, self.packaging())
+        except ValueError as e:
+            self.info.setText(str(e)); self.info.setStyleSheet(f"color:{RED};font-weight:600;")
+            self.ok.setEnabled(False)
+            return
+        c = pv["case"]
+        lines = [f"{pv['group']} becomes the master of {pv['single']}: it will use the group's cost and price, "
+                 f"and the case no longer follows its own price.",
+                 f"{c['name']} (×{c['qty']}): cost {format_currency(c['old_cost'])} → {format_currency(c['new_cost'])}, "
+                 f"price {format_currency(c['old_price'])} → {format_currency(c['new_price'])}."]
+        if pv["moved_stock"]:
+            lines.append(f"{pv['moved_stock']} units of {pv['single']} stock move into the group's shared stock "
+                         f"({pv['group_stock_before']} → {pv['group_stock_after']}).")
+        self.info.setText("\n\n".join(lines)); self.info.setStyleSheet(f"color:{DARK_CARD};font-size:12px;")
+        self.ok.setEnabled(True)

@@ -22,6 +22,8 @@ from core import init_all_databases                            # noqa: E402
 init_all_databases()
 from core import db_config as C, db_products as P              # noqa: E402
 from ui.supervisor.product_dialog import ProductDialog          # noqa: E402
+from ui.supervisor import product_dialog as PD                  # noqa: E402
+from PyQt6.QtWidgets import QDialog                             # noqa: E402
 
 USER = {"id": 1, "role": "supervisor", "full_name": "T"}
 _n = [0]
@@ -162,6 +164,117 @@ class Dialog(unittest.TestCase):
         d.f_cost[1].setText("2.00")
         d._save()
         self.assertEqual(P.get_product_by_id(case)["cost"], 12.00)
+
+
+class GroupPackaging(unittest.TestCase):
+    """Variant groups in the packaging dialog: a mixed case of the whole group, and a single cut from
+    a case joining a group (the group takes over)."""
+
+    def setUp(self):
+        C.set("case_profit_pct", "0.10")
+        SHOWN.clear()
+        self._exec = PD.JoinGroupDialog.exec
+        self.dialogs = []
+
+        def fake_exec(dlg):                      # stands in for the user pressing the button
+            self.dialogs.append(dlg)
+            return QDialog.DialogCode.Accepted if self.accept_join else QDialog.DialogCode.Rejected
+        self.accept_join = True
+        PD.JoinGroupDialog.exec = fake_exec
+
+    def tearDown(self):
+        PD.JoinGroupDialog.exec = self._exec
+
+    def test_add_case_offers_the_whole_group_only_for_a_variant_member(self):
+        d = ProductDialog(USER)
+        d.t_add_case.setChecked(True)
+        self.assertFalse(d.addcase_panel.of_combo.isVisibleTo(d))
+        vg = P.add_variant_group(f"SCENTS {_bc()}", 1.00, 1.80, 60)
+        d.f_variant_group.set_value(vg)
+        d.f_variant_group.selectionChanged.emit(vg, "SCENTS")      # what picking it from the list does
+        self.assertTrue(d.addcase_panel.of_combo.isVisibleTo(d))
+        self.assertEqual(d.addcase_panel.of_combo.count(), 2)
+
+    def test_add_a_mixed_case_of_the_whole_group(self):
+        vg = P.add_variant_group(f"SCENTS {_bc()}", 1.00, 1.80, 60)
+        d = ProductDialog(USER)
+        fill(d, "LAVENDER", "1.00")
+        d.f_variant_group.set_value(vg)
+        d.t_add_case.setChecked(True)
+        ap = d.addcase_panel
+        ap.of_combo.setCurrentIndex(ap.of_combo.findData("group"))
+        ap.units.setValue(12); ap.name.setText("mixed scents 12"); ap.barcode.setText(_bc())
+        self.assertIn("cost $12.00", ap.preview.text())
+        d._save()
+        self.assertEqual(d.result(), 1)
+        case = P.get_product_by_barcode(ap.barcode.text())
+        self.assertEqual((case["case_variant_group_id"], case["case_product_id"], case["case_qty"]), (vg, None, 12))
+        self.assertEqual(P.get_pack_info(case["id"])["role"], "case_of_variant_group")
+        P.decrement_stock(case["id"], 1)
+        self.assertEqual(P.get_variant_group_by_id(vg)["stock"], 48)
+
+    def _follower(self, stock=0):
+        out = P.save_product(None, dict(barcode=_bc(), name="SOAP CASE", cost=24.0, selling_price=30.0,
+                                        gct_applicable=1),
+                             {"kind": "add_single", "units": 24, "single_barcode": _bc(), "single_name": "SOAP BAR",
+                              "single_price_mode": "follow", "single_premium_pct": 20.0})
+        if stock:
+            P.adjust_stock(out["created_id"], stock, "Restock")
+        return out["id"], out["created_id"]
+
+    def test_a_follower_can_pick_a_group_and_the_group_takes_over(self):
+        case, single = self._follower(stock=24)
+        vg = P.add_variant_group(f"SOAPS {_bc()}", 1.25, 2.00, 10)
+        d = ProductDialog(USER, editing_id=single)
+        self.assertTrue(d.f_variant_group.isEnabled(), "a follower may now be put in a group")
+        d.f_variant_group.set_value(vg)
+        d._save()
+        self.assertEqual(len(self.dialogs), 1, "the confirmation was shown")
+        self.assertIn("30.00", self.dialogs[0].info.text())          # the case's new cost
+        self.assertEqual(d.result(), 1)
+        c = P.get_product_by_id(case)
+        self.assertEqual((c["case_master"], c["cost"], c["selling_price"]), (None, 30.00, 33.00))
+        self.assertEqual(P.get_product_by_id(single)["variant_group_id"], vg)
+        self.assertEqual(P.get_variant_group_by_id(vg)["stock"], 34)
+        self.assertEqual(P.get_pack_info(case)["role"], "case_of_single")
+
+    def test_cancelling_the_confirmation_saves_nothing(self):
+        case, single = self._follower(stock=24)
+        vg = P.add_variant_group(f"SOAPS {_bc()}", 1.25, 2.00, 10)
+        d = ProductDialog(USER, editing_id=single)
+        d.f_variant_group.set_value(vg)
+        self.accept_join = False
+        d._save()
+        self.assertNotEqual(d.result(), 1)
+        self.assertEqual(P.get_product_by_id(case)["case_master"], "case")
+        self.assertIsNone(P.get_product_by_id(single)["variant_group_id"])
+        self.assertEqual(P.get_variant_group_by_id(vg)["stock"], 10)
+
+    def test_the_confirmation_lets_you_pick_how_the_case_is_priced(self):
+        case, single = self._follower()
+        vg = P.add_variant_group(f"SOAPS {_bc()}", 1.25, 2.00, 0)
+        d = ProductDialog(USER, editing_id=single)
+        d.f_variant_group.set_value(vg)
+        orig = PD.JoinGroupDialog.exec
+
+        def pick(dlg):
+            dlg.rule.combo.setCurrentIndex(dlg.rule.combo.findData("pack_discount")); dlg.rule.pct.setValue(5.0)
+            return QDialog.DialogCode.Accepted
+        PD.JoinGroupDialog.exec = pick
+        try:
+            d._save()
+        finally:
+            PD.JoinGroupDialog.exec = orig
+        c = P.get_product_by_id(case)
+        self.assertEqual((c["case_price_mode"], c["selling_price"]), ("pack_discount", 45.60))
+
+    def test_a_follower_saved_without_a_group_still_changes_nothing_about_groups(self):
+        case, single = self._follower()
+        d = ProductDialog(USER, editing_id=single)
+        d.f_name[1].setText("SOAP BAR 100G")
+        d._save()
+        self.assertEqual(self.dialogs, [])
+        self.assertEqual(P.get_product_by_id(case)["case_master"], "case")
 
 
 if __name__ == "__main__":
