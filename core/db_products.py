@@ -712,8 +712,26 @@ def cashier_search(text: str, mode: str = "hybrid",
         exact = get_product_by_barcode(text)
         if exact or mode == "code":
             return exact, []
-    return None, get_products(search=text, limit=limit, relevance=True,
-                              names_only=(mode == "name"))
+    found = get_products(search=text, limit=limit, relevance=True,
+                         names_only=(mode == "name"))
+    _label_packs(found)
+    return None, found
+
+
+def _label_packs(products: list[dict]):
+    """Set p['pack_label']: 'CASE ×N' for a case, 'SINGLE' for a product that a case is
+    made of (itself, or its whole variant group), '' for a regular item."""
+    with _conn() as con:
+        for p in products:
+            if p["is_case"]:
+                p["pack_label"] = f"CASE ×{p['case_qty']}" if p["case_qty"] else "CASE"
+                continue
+            has_case = con.execute(
+                "SELECT 1 FROM products WHERE is_case = 1 AND case_product_id = ? "
+                "UNION ALL "
+                "SELECT 1 FROM products WHERE is_case = 1 AND case_variant_group_id = ? LIMIT 1",
+                (p["id"], p["variant_group_id"])).fetchone()
+            p["pack_label"] = "SINGLE" if has_case else ""
 
 
 def get_product_by_barcode(barcode: str) -> dict | None:

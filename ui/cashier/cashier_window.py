@@ -789,7 +789,9 @@ class CashierWindow(BaseWindow):
         else:
             for p in results:
                 tag = "  [GCT]" if p["gct_applicable"] else "  [No GCT]"
-                item = QListWidgetItem(f"  {p['name']}  —  {format_currency(p['effective_selling_price'])}{tag}")
+                pack = f"  [{p['pack_label']}]" if p.get("pack_label") else ""
+                item = QListWidgetItem(
+                    f"  {p['name']}{pack}  —  {format_currency(p['effective_selling_price'])}{tag}")
                 item.setData(Qt.ItemDataRole.UserRole, p)
                 self.results_list.addItem(item)
             n = len(results)

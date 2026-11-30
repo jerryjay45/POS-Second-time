@@ -51,6 +51,27 @@ class CashierSearchTests(unittest.TestCase):
         self.assertEqual(self.search("cola", "hybrid"), (None, ["750100", "750101"]))
 
 
+class PackLabelTests(unittest.TestCase):
+
+    def labels(self, text):
+        return {p["barcode"]: p["pack_label"] for p in P.cashier_search(text, "name")[1]}
+
+    def test_case_single_and_regular(self):
+        single = P.add_product("PK1", "JUICE CAN", 1.0, 2.0)
+        P.add_product("PK2", "JUICE CASE", 20.0, 30.0, is_case=True, case_qty=24,
+                      case_product_id=single)
+        P.add_product("PK3", "JUICE BOTTLE", 1.0, 2.0)
+        self.assertEqual(self.labels("juice"),
+                         {"PK1": "SINGLE", "PK2": "CASE ×24", "PK3": ""})
+
+    def test_case_of_a_whole_variant_group(self):
+        group = P.add_variant_group("PUNCH", 1.0, 2.0)
+        P.add_product("PK4", "PUNCH RED", 1.0, 2.0, variant_group_id=group)
+        P.add_product("PK5", "PUNCH MIXED CASE", 10.0, 15.0, is_case=True, case_qty=12,
+                      case_variant_group_id=group)
+        self.assertEqual(self.labels("punch"), {"PK4": "SINGLE", "PK5": "CASE ×12"})
+
+
 class CashierPrefsTests(unittest.TestCase):
 
     def test_defaults(self):
