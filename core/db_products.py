@@ -625,6 +625,12 @@ def get_low_stock_variant_groups(threshold: int = 5) -> list[dict]:
 
 # ── Products ─────────────────────────────────────────────────────────────────
 
+_FOLLOW_GROUP_SQL = (
+    "(p.is_case = 1 AND p.case_variant_group_id IS NOT NULL"
+    " AND p.discount_level1_id IS NULL AND p.discount_level2_id IS NULL"
+    " AND p.inline_discount1_qty IS NULL AND p.inline_discount1_pct IS NULL"
+    " AND p.inline_discount2_qty IS NULL AND p.inline_discount2_pct IS NULL)")
+
 _PRODUCT_SELECT = """
     SELECT p.*,
            g.name  AS group_name,
@@ -638,17 +644,21 @@ _PRODUCT_SELECT = """
            COALESCE(vg.cost, ag.cost, p.cost)                   AS effective_cost,
            COALESCE(vg.selling_price, ag.selling_price, p.selling_price) AS effective_selling_price,
            COALESCE(vg.stock, p.stock)                          AS effective_stock,
-           COALESCE(vg.discount_level1_id, ag.discount_level1_id, p.discount_level1_id) AS effective_discount_level1_id,
-           COALESCE(vg.discount_level2_id, ag.discount_level2_id, p.discount_level2_id) AS effective_discount_level2_id,
-           COALESCE(vg.inline_discount1_qty, ag.inline_discount1_qty, p.inline_discount1_qty) AS effective_inline_discount1_qty,
-           COALESCE(vg.inline_discount1_pct, ag.inline_discount1_pct, p.inline_discount1_pct) AS effective_inline_discount1_pct,
-           COALESCE(vg.inline_discount2_qty, ag.inline_discount2_qty, p.inline_discount2_qty) AS effective_inline_discount2_qty,
-           COALESCE(vg.inline_discount2_pct, ag.inline_discount2_pct, p.inline_discount2_pct) AS effective_inline_discount2_pct
+           -- A case of a variant group with NO discount of its own follows the group's
+           -- discount (discount_follows_group = 1); a case with its own discount keeps it.
+           CASE WHEN {FOLLOW} THEN cvg.discount_level1_id    ELSE COALESCE(vg.discount_level1_id, ag.discount_level1_id, p.discount_level1_id) END AS effective_discount_level1_id,
+           CASE WHEN {FOLLOW} THEN cvg.discount_level2_id    ELSE COALESCE(vg.discount_level2_id, ag.discount_level2_id, p.discount_level2_id) END AS effective_discount_level2_id,
+           CASE WHEN {FOLLOW} THEN cvg.inline_discount1_qty  ELSE COALESCE(vg.inline_discount1_qty, ag.inline_discount1_qty, p.inline_discount1_qty) END AS effective_inline_discount1_qty,
+           CASE WHEN {FOLLOW} THEN cvg.inline_discount1_pct  ELSE COALESCE(vg.inline_discount1_pct, ag.inline_discount1_pct, p.inline_discount1_pct) END AS effective_inline_discount1_pct,
+           CASE WHEN {FOLLOW} THEN cvg.inline_discount2_qty  ELSE COALESCE(vg.inline_discount2_qty, ag.inline_discount2_qty, p.inline_discount2_qty) END AS effective_inline_discount2_qty,
+           CASE WHEN {FOLLOW} THEN cvg.inline_discount2_pct  ELSE COALESCE(vg.inline_discount2_pct, ag.inline_discount2_pct, p.inline_discount2_pct) END AS effective_inline_discount2_pct,
+           CASE WHEN {FOLLOW} THEN 1 ELSE 0 END AS discount_follows_group
     FROM   products p
     LEFT   JOIN groups         g  ON g.id  = p.group_id
     LEFT   JOIN alias_groups   ag ON ag.id = p.alias_group_id
     LEFT   JOIN variant_groups vg ON vg.id = p.variant_group_id
-"""
+    LEFT   JOIN variant_groups cvg ON cvg.id = p.case_variant_group_id
+""".replace("{FOLLOW}", _FOLLOW_GROUP_SQL)
 
 
 def get_products(search: str = "", group_id: int = None,

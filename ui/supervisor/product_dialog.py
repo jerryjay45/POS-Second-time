@@ -429,6 +429,17 @@ class ProductDialog(QDialog):
         self.f_case_qty2.setStyleSheet(self._input_style())
         self.f_case_qty2.valueChanged.connect(self._on_case_variant_group_changed)
         m2_left.addWidget(self.f_case_qty2)
+        m2_left.addWidget(self._flabel("Case Price"))
+        self.case_rule2 = CasePriceRule()
+        self.case_rule2.changed.connect(self._on_case_variant_group_changed)
+        m2_left.addWidget(self.case_rule2)
+        m2_left.addWidget(self._flabel("Discount"))
+        self.f_case_disc_src = QComboBox(); self.f_case_disc_src.setMinimumHeight(32)
+        self.f_case_disc_src.setStyleSheet(self._input_style())
+        self.f_case_disc_src.addItem("Use the group's discount (follows the group)", "group")
+        self.f_case_disc_src.addItem("Custom discount (set in Discounts)", "custom")
+        self.f_case_disc_src.currentIndexChanged.connect(self._apply_case_discount_state)
+        m2_left.addWidget(self.f_case_disc_src)
         m2_left.addStretch()
 
         m2_right.addWidget(self._flabel("Restock Variant Group Stock"))
@@ -580,10 +591,13 @@ class ProductDialog(QDialog):
         self.t_case.setChecked(bool(p["is_case"]) and p.get("case_master") != "case")
         if p["is_case"] and p.get("case_master") != "case":
             is_variant_mode = bool(p.get("case_variant_group_id"))
-            self.case_mode_linked.setChecked(not is_variant_mode)
-            self.case_mode_variant.setChecked(is_variant_mode)
+            self._select_case_mode(not is_variant_mode)   # also shows the matching panel
             if is_variant_mode:
                 self.f_case_qty2.setValue(p.get("case_qty") or 1)
+                self.case_rule2.set_values(p.get("case_price_mode"), p.get("pack_discount_pct"), p.get("selling_price"))
+                self.f_case_disc_src.blockSignals(True)
+                self.f_case_disc_src.setCurrentIndex(0 if p.get("discount_follows_group") else 1)
+                self.f_case_disc_src.blockSignals(False)
                 self._populate_case_variant_group_combo(select_id=p.get("case_variant_group_id"))
                 self.f_group.setEnabled(True)
                 self.f_group.setToolTip("")
@@ -644,6 +658,7 @@ class ProductDialog(QDialog):
         self.stock_qty.setValue(1)
         self.stock_reason.setCurrentIndex(0)
         self.stock_section.setVisible(not p["is_case"])
+        self._apply_case_discount_state()
         self._apply_pack_role(p)
         self._sync_type_ui()
 
@@ -731,15 +746,27 @@ class ProductDialog(QDialog):
             pack_discount_pct = pct
         elif is_variant_mode and case_variant_group_id:
             g = get_variant_group_by_id(case_variant_group_id)
-            if g and g["cost"] > 0:
-                cost = round(g["cost"] * (case_qty or 1), 4)
-                self.f_cost[1].setText(str(cost))
-            selling_price = round(cost * (1 + case_profit_pct), 2)
+            v = self.case_rule2.values()
+            try:
+                mode, pct = cp.check_case_mode(v["case_price_mode"], v["pack_discount_pct"])
+            except ValueError as e:
+                QMessageBox.warning(self, "Case Price", str(e)); return
+            if mode == "manual" and v["case_price"] <= 0:
+                QMessageBox.warning(self, "Case Price", "Enter the case's price."); return
+            cost, selling_price = cp.price_case(cost, self._get_selling_price(cost, group_id),
+                                                g["cost"] if g else 0.0, g["selling_price"] if g else 0.0,
+                                                case_qty or 1, mode, pct, case_profit_pct)
+            if mode == "manual":
+                selling_price = v["case_price"]
+            self.f_cost[1].setText(str(cost))
+            case_price_mode = None if mode == "markup" else mode
+            pack_discount_pct = pct
         else:
             selling_price = self._get_selling_price(cost, group_id)
 
-        disc1_id = self.f_disc1.currentData()
-        disc2_id = self.f_disc2.currentData()
+        follow_group_discount = self._case_follows_group_discount()
+        disc1_id = None if follow_group_discount else self.f_disc1.currentData()
+        disc2_id = None if follow_group_discount else self.f_disc2.currentData()
         if disc1_id == "custom": disc1_id = None
         if disc2_id == "custom": disc2_id = None
 
@@ -759,13 +786,19 @@ class ProductDialog(QDialog):
             discount_level1_id=disc1_id,
             discount_level2_id=disc2_id,
         )
-        if self.f_disc1.currentData() == "custom":
+        if follow_group_discount:
+            # the case keeps no discount of its own: the cashier reads the group's, live
+            for k in ("inline_discount1_qty", "inline_discount1_pct", "inline_discount2_qty", "inline_discount2_pct"):
+                kwargs[k] = None
+        elif self.f_disc1.currentData() == "custom":
             kwargs["inline_discount1_qty"] = self.f_disc1_qty.value()
             kwargs["inline_discount1_pct"] = self.f_disc1_pct.value()
         elif self.f_disc1.currentData() is not None:
             kwargs["inline_discount1_qty"] = None
             kwargs["inline_discount1_pct"] = None
-        if self.f_disc2.currentData() == "custom":
+        if follow_group_discount:
+            pass
+        elif self.f_disc2.currentData() == "custom":
             kwargs["inline_discount2_qty"] = self.f_disc2_qty.value()
             kwargs["inline_discount2_pct"] = self.f_disc2_pct.value()
         elif self.f_disc2.currentData() is not None:
@@ -929,6 +962,9 @@ class ProductDialog(QDialog):
         self.single_panel.clear(); self.single_panel.setVisible(False)
         self.addcase_panel.clear(); self.addcase_panel.setVisible(False)
         self.case_rule.set_values("markup", None, 0.0)
+        self.case_rule2.set_values("markup", None, 0.0)
+        self.f_case_disc_src.blockSignals(True); self.f_case_disc_src.setCurrentIndex(0)
+        self.f_case_disc_src.blockSignals(False)
         self.pack_note.setVisible(False)
         self._follower = False
         self._pair_role = None
@@ -1089,6 +1125,7 @@ class ProductDialog(QDialog):
             self.f_group.setEnabled(True)
             self.f_group.setToolTip("")
             self.stock_section.setVisible(bool(self._editing_product_id))
+            self._apply_case_discount_state()
 
     def _select_case_mode(self, linked: bool):
         """Enforce the two case-mode checkboxes as a two-way exclusive
@@ -1112,6 +1149,7 @@ class ProductDialog(QDialog):
             self._on_case_parent_changed()
         else:
             self._on_case_variant_group_changed()
+        self._apply_case_discount_state()
 
     # ── Mode 1 helpers ────────────────────────────────────────────────────────
 
@@ -1223,22 +1261,38 @@ class ProductDialog(QDialog):
         self.f_case_variant_group_combo.blockSignals(False)
         self._on_case_variant_group_changed()
 
-    def _on_case_variant_group_changed(self):
+    def _on_case_variant_group_changed(self, *_):
         gid = self.f_case_variant_group_combo.currentData()
         if not gid:
             self.case_grp_info_lbl.setText("")
             self.pool_stock_lbl.setText("Select a variant group to see its stock.")
             self.pool_restock_add_btn.setEnabled(False)
             self.pool_restock_remove_btn.setEnabled(False)
+            self._apply_case_discount_state()
             return
         g = get_variant_group_by_id(gid)
         if not g: return
         qty = self.f_case_qty2.value() or 1
-        derived_cost = round(g["cost"] * qty, 4)
+        v = self.case_rule2.values()
+        try:
+            mode, pct = cp.check_case_mode(v["case_price_mode"], v["pack_discount_pct"])
+            c_cost, c_price = cp.price_case(0.0, v["case_price"], g["cost"], g["selling_price"], qty, mode, pct,
+                                            self._case_profit())
+            if mode == "manual":
+                c_price = v["case_price"]
+            save = cp.savings(g["selling_price"], qty, c_price)
+            tail = f"  ·  saves {format_currency(save)} vs {qty} singles" if save > 0 else ""
+            price_line = (f"Case cost = ${g['cost']:.4f} × {qty} = ${c_cost:.4f}  ·  "
+                          f"price {format_currency(c_price)}{tail}  (auto-set on save)")
+            # show the figures that will be saved, so the Cost field is not left stale
+            if g["cost"] > 0:
+                self.f_cost[1].setText(str(c_cost))
+                self.f_price.setText(format_currency(c_price))   # after the cost, which also redraws it
+        except ValueError as e:
+            price_line = str(e)
         self.case_grp_info_lbl.setText(
             f"Group cost/unit: ${g['cost']:.4f}   Group price/unit: {format_currency(g['selling_price'])}\n"
-            f"Case cost = ${g['cost']:.4f} × {qty} = ${derived_cost:.4f}  (auto-set on save)"
-        )
+            + price_line)
         stock = g["stock"]
         self.pool_stock_lbl.setText(
             f"Group stock: {stock} unit{'s' if stock != 1 else ''} available "
@@ -1246,6 +1300,50 @@ class ProductDialog(QDialog):
         self.pool_restock_add_btn.setEnabled(True)
         self.pool_restock_remove_btn.setEnabled(True)
         self.pool_restock_feedback.setText("")
+        self._apply_case_discount_state()
+
+    # ── Discounts of a case of a variant group ──────────────────────────────
+
+    def _case_is_variant_mode(self) -> bool:
+        return bool(self.t_case.isChecked() and self.case_mode_variant.isChecked()
+                    and self.f_case_variant_group_combo.currentData())
+
+    def _case_follows_group_discount(self) -> bool:
+        """True when this case should carry no discount of its own and follow its variant group's."""
+        return self._case_is_variant_mode() and self.f_case_disc_src.currentData() == "group"
+
+    def _set_disc_widgets(self, d: dict | None):
+        """Show a set of discount settings (a variant group's row, or nothing) in the Discounts fields."""
+        d = d or {}
+        for t in ("1", "2"):
+            combo = getattr(self, f"f_disc{t}"); custom = getattr(self, f"f_disc{t}_custom")
+            qty, pct = d.get(f"inline_discount{t}_qty"), d.get(f"inline_discount{t}_pct")
+            want = "custom" if (qty and pct) else d.get(f"discount_level{t}_id")
+            for i in range(combo.count()):
+                if combo.itemData(i) == want:
+                    combo.setCurrentIndex(i); break
+            else:
+                combo.setCurrentIndex(0)
+            if qty and pct:
+                getattr(self, f"f_disc{t}_qty").setValue(int(qty))
+                getattr(self, f"f_disc{t}_pct").setValue(float(pct))
+            custom.setVisible(want == "custom")
+
+    def _apply_case_discount_state(self, *_):
+        """'Use the group's discount' shows the group's discounts read-only; 'Custom' leaves the fields editable."""
+        if not hasattr(self, "f_case_disc_src"):
+            return
+        follow = self._case_follows_group_discount()
+        if follow:
+            g = get_variant_group_by_id(self.f_case_variant_group_combo.currentData())
+            self._set_disc_widgets(g)
+        elif getattr(self, "_disc_showing_group", False):
+            self._set_disc_widgets(None)        # leaving the group's values: start the custom ones clean
+        self._disc_showing_group = follow
+        for w in (self.f_disc1, self.f_disc2, self.f_disc1_qty, self.f_disc1_pct, self.f_disc2_qty, self.f_disc2_pct):
+            w.setEnabled(not follow)
+        self.f_case_disc_src.setToolTip(
+            "Custom with no discount chosen means no discount of its own, so the case follows the group.")
 
     def _create_variant_group_inline(self):
         dlg = QDialog(self); dlg.setWindowTitle("New Variant Group")
