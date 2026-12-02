@@ -702,13 +702,26 @@ def _kind_cols(kind: str) -> tuple[str, str]:
     return _GROUP_KINDS[kind]
 
 
+def markup_price(cost: float, markup_group_id: int | None) -> float:
+    """The selling price the app works out: cost x (1 + the markup group's profit margin), to the cent.
+    With no markup group (or a margin of 0) the price is the cost itself. Same rule as the product dialog."""
+    cost = float(cost or 0.0)
+    m = 0.0
+    if markup_group_id:
+        with _conn() as con:
+            r = con.execute("SELECT profit_margin FROM groups WHERE id = ?", (markup_group_id,)).fetchone()
+        m = float(r[0]) if r and r[0] else 0.0
+    return round(cost * (1 + m), 2) if m and cost else round(cost, 2)
+
+
 def get_group_members(kind: str, group_id: int) -> list[dict]:
     """The products in an alias ('alias') or variant ('variant') group, by name:
-    id, barcode, name, stock (the product's own column; a variant member's real stock is the group's)."""
+    id, barcode, name, stock (the product's own column; a variant member's real stock is the group's),
+    group_id (its markup group)."""
     col, _ = _kind_cols(kind)
     with _conn() as con:
         return [dict(r) for r in con.execute(
-            f"SELECT id, barcode, name, stock FROM products WHERE {col} = ? ORDER BY name COLLATE NOCASE",
+            f"SELECT id, barcode, name, stock, group_id FROM products WHERE {col} = ? ORDER BY name COLLATE NOCASE",
             (group_id,))]
 
 
@@ -724,7 +737,7 @@ def list_groupable_products(kind: str, group_id: int | None = None, search: str 
     q = search.strip()
     with _conn() as con:
         rows = con.execute(
-            f"""SELECT p.id, p.barcode, p.name, p.stock,
+            f"""SELECT p.id, p.barcode, p.name, p.stock, p.group_id,
                        (p.{col} IS NOT NULL AND p.{col} = ?) AS in_group,
                        p.alias_group_id, p.variant_group_id,
                        ag.name AS alias_name, vg.name AS variant_name
@@ -738,6 +751,7 @@ def list_groupable_products(kind: str, group_id: int | None = None, search: str 
     out = []
     for r in rows:
         d = {"id": r["id"], "barcode": r["barcode"], "name": r["name"], "stock": r["stock"] or 0,
+             "markup_group_id": r["group_id"],
              "in_group": bool(r["in_group"]), "other_kind": None, "other_id": None, "other_name": None}
         if r["alias_group_id"] and not (kind == "alias" and r["alias_group_id"] == group_id):
             d.update(other_kind="alias", other_id=r["alias_group_id"], other_name=r["alias_name"])
@@ -791,7 +805,7 @@ def item_group_change_notes(kind: str, group_id: int | None, add_ids=(), move_id
 
 def save_item_group(kind: str, group_id: int | None, name: str, cost: float, selling_price: float,
                     discounts: dict | None = None, add_ids=(), move_ids=(), remove_ids=(),
-                    adjusted_by: int | None = None) -> dict:
+                    adjusted_by: int | None = None, markup_group_id: int | None = None) -> dict:
     """Create (group_id None) or edit an alias ('alias') or variant ('variant') group, and put products
     in and take products out, all in ONE transaction: either everything is saved or nothing is.
 
@@ -802,6 +816,10 @@ def save_item_group(kind: str, group_id: int | None, name: str, cost: float, sel
         stock goes into a variant group's shared stock (logged).
     remove_ids: members to take out. They become ordinary products that keep the group's cost, price
         and discounts. Leaving a variant group, a product's own stock starts at 0.
+    markup_group_id: when given, every product in the group after the save is put in that markup group
+        (the app's "product groups": the profit margin the price is worked out from), so a later edit of
+        a member in the product dialog works the price out the same way. The caller works the price out
+        (see markup_price); None leaves the products' markup groups alone.
     Cases and singles that follow a case can't be added (ValueError).
     Returns {'id', 'created', 'added', 'moved', 'removed', 'stock_moved_in', 'cases': [repriced cases]}."""
     col, table = _kind_cols(kind)
@@ -897,6 +915,10 @@ def save_item_group(kind: str, group_id: int | None, name: str, cost: float, sel
         if members and (cost <= 0 or selling_price <= 0):
             raise ValueError("Enter the group's cost and price: its products sell at the group's price.")
 
+        if markup_group_id is not None:
+            if not con.execute("SELECT 1 FROM groups WHERE id = ?", (markup_group_id,)).fetchone():
+                raise ValueError("That markup group no longer exists.")
+            con.execute(f"UPDATE products SET group_id = ? WHERE {col} = ?", (markup_group_id, group_id))
         out["cases"] = (cascade_alias_group_to_cases if kind == "alias"
                         else cascade_variant_group_to_cases)(con, group_id)
         con.commit()

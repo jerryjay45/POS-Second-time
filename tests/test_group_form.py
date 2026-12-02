@@ -300,7 +300,7 @@ class FormDialogTests(unittest.TestCase):
         a, b = _prod(), _prod()
         dlg = GroupFormDialog("alias", None, USER)
         dlg.f_name.setText(_name("FORM"))
-        dlg.f_cost.setValue(3.0); dlg.f_price.setValue(4.5)
+        dlg.f_cost.setValue(3.0)
         d = dlg._disc[1]
         d["combo"].setCurrentIndex(d["combo"].findData("custom"))
         d["qty"].setValue(3); d["pct"].setValue(4.0)
@@ -320,7 +320,7 @@ class FormDialogTests(unittest.TestCase):
         dlg.search.setText("nothing matches this")
         self.assertEqual(dlg.table.rowCount(), 0)
         dlg.search.setText("")
-        dlg.f_name.setText(_name("KEEP")); dlg.f_cost.setValue(1); dlg.f_price.setValue(2)
+        dlg.f_name.setText(_name("KEEP")); dlg.f_cost.setValue(1)
         dlg.save()
         self.assertEqual([m["id"] for m in P.get_group_members("alias", dlg.saved_id)], [a])
 
@@ -332,7 +332,7 @@ class FormDialogTests(unittest.TestCase):
         _tick(dlg, a)
         self.assertTrue(any("already in the alias group" in t for t in seen))
         self.assertEqual(dlg.table.item(_row_of(dlg, a), 0).checkState(), Qt.CheckState.Unchecked)
-        dlg.f_name.setText(_name("G2")); dlg.f_cost.setValue(1); dlg.f_price.setValue(2)
+        dlg.f_name.setText(_name("G2")); dlg.f_cost.setValue(1)
         dlg.save()
         self.assertEqual(P.get_product_by_id(a)["alias_group_id"], g1)
 
@@ -342,7 +342,7 @@ class FormDialogTests(unittest.TestCase):
         self._yes()
         dlg = GroupFormDialog("alias", None, USER)
         _tick(dlg, a)
-        dlg.f_name.setText(_name("G2")); dlg.f_cost.setValue(5); dlg.f_price.setValue(6)
+        dlg.f_name.setText(_name("G2")); dlg.f_cost.setValue(5)
         dlg.save()
         self.assertEqual(P.get_product_by_id(a)["alias_group_id"], dlg.saved_id)
         self.assertEqual(P.get_group_members("alias", g1), [])
@@ -384,7 +384,7 @@ class FormDialogTests(unittest.TestCase):
         a = _prod(stock=6)
         seen = self._yes()
         dlg = GroupFormDialog("variant", None, USER)
-        dlg.f_name.setText(_name("VW")); dlg.f_cost.setValue(1); dlg.f_price.setValue(2)
+        dlg.f_name.setText(_name("VW")); dlg.f_cost.setValue(1)
         _tick(dlg, a)
         dlg.save()
         self.assertTrue(any("6 units" in t for t in seen))
@@ -393,10 +393,80 @@ class FormDialogTests(unittest.TestCase):
     def test_cancel_changes_nothing(self):
         a = _prod()
         dlg = GroupFormDialog("alias", None, USER)
-        dlg.f_name.setText(_name("CAN")); dlg.f_cost.setValue(1); dlg.f_price.setValue(2)
+        dlg.f_name.setText(_name("CAN")); dlg.f_cost.setValue(1)
         _tick(dlg, a)
         dlg.reject()
         self.assertIsNone(P.get_product_by_id(a)["alias_group_id"])
+
+
+def _markup(name, margin):
+    g = P.add_group(name + _bc())
+    P.update_group_margin(g, margin)
+    return g
+
+
+class PriceIsCalculated(unittest.TestCase):
+    def test_markup_price_is_cost_times_one_plus_margin_or_the_cost_with_none(self):
+        g = _markup("M25", 0.25)
+        self.assertEqual(P.markup_price(8.0, g), 10.0)
+        self.assertEqual(P.markup_price(1.2345, None), 1.23)
+        self.assertEqual(P.markup_price(0, g), 0.0)
+
+    def test_the_price_field_cannot_be_typed_in_and_follows_cost_and_markup(self):
+        g = _markup("M50", 0.5)
+        dlg = GroupFormDialog("alias", None, USER)
+        self.assertTrue(dlg.f_price.isReadOnly())
+        dlg.f_cost.setValue(10.0)
+        self.assertEqual(dlg.f_price.text(), "10.00")                 # no markup group: price is the cost
+        dlg.f_markup.setCurrentIndex(dlg.f_markup.findData(g))
+        self.assertEqual(dlg.f_price.text(), "15.00")
+        dlg.f_cost.setValue(20.0)
+        self.assertEqual(dlg.f_price.text(), "30.00")
+
+    def test_saving_stores_the_calculated_price_and_puts_members_in_the_markup_group(self):
+        g = _markup("MS", 0.5)
+        a = _prod()
+        seen = []
+        orig = QMessageBox.exec
+        QMessageBox.exec = lambda box: (seen.append(box.text()), QMessageBox.StandardButton.Yes)[1]
+        try:
+            dlg = GroupFormDialog("alias", None, USER)
+            dlg.f_name.setText(_name("MP")); dlg.f_cost.setValue(10.0)
+            dlg.f_markup.setCurrentIndex(dlg.f_markup.findData(g))
+            _tick(dlg, a)
+            dlg.save()
+        finally:
+            QMessageBox.exec = orig
+        self.assertTrue(any("markup group" in t for t in seen))
+        self.assertEqual(P.get_alias_group_by_id(dlg.saved_id)["selling_price"], 15.0)
+        p = P.get_product_by_id(a)
+        self.assertEqual(p["group_id"], g)
+        self.assertEqual(p["effective_selling_price"], 15.0)
+
+    def test_the_markup_group_the_ticked_products_share_is_picked_for_you_until_you_choose(self):
+        g = _markup("MSH", 0.2)
+        a = _prod(group_id=g)
+        dlg = GroupFormDialog("alias", None, USER)
+        _tick(dlg, a)
+        self.assertEqual(dlg.f_markup.currentData(), g)
+        dlg2 = GroupFormDialog("alias", None, USER)
+        dlg2.f_markup.setCurrentIndex(0)
+        dlg2._markup_touched = True
+        _tick(dlg2, a)
+        self.assertIsNone(dlg2.f_markup.currentData())
+
+    def test_editing_without_touching_cost_or_markup_keeps_the_stored_price(self):
+        g = P.save_item_group("alias", None, _name("OLD"), 48.0, 60.0)["id"]    # a price no markup would give
+        dlg = GroupFormDialog("alias", g, USER)
+        self.assertEqual(dlg.f_price.text(), "60.00")
+        dlg.save()
+        self.assertEqual(P.get_alias_group_by_id(g)["selling_price"], 60.0)
+
+    def test_core_leaves_markup_groups_alone_when_none_is_given(self):
+        mg = _markup("MK", 0.1)
+        a = _prod(group_id=mg)
+        P.save_item_group("alias", None, _name("NM"), 1.0, 2.0, add_ids=[a])
+        self.assertEqual(P.get_product_by_id(a)["group_id"], mg)
 
 
 class FormPaintsItsOwnBackground(unittest.TestCase):

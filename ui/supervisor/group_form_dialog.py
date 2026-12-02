@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core.db_products import (
-    get_alias_group_by_id, get_discount_levels, get_group_members, get_variant_group_by_id,
+    get_alias_group_by_id, get_discount_levels, get_groups, markup_price, get_group_members, get_variant_group_by_id,
     item_group_change_notes, list_groupable_products, save_item_group,
 )
 from ui.shared.theme import (
@@ -45,6 +45,9 @@ class GroupFormDialog(QDialog):
         self._ticked: set[int] = set(self._initial)       # who should be in the group when saved
         self._moves: set[int] = set()                      # ticked products that leave another group
         self._building = False
+        self._price = 0.0
+        self._markup_touched = False
+        self._product_markup: dict[int, int | None] = {m["id"]: m["group_id"] for m in self._members}
         self.setObjectName("groupForm")
         self.setWindowTitle(f"{'Edit' if group_id else 'New'} {self._label} group")
         self.setModal(True)
@@ -108,12 +111,25 @@ class GroupFormDialog(QDialog):
         c.addWidget(self.f_cost)
         top.addLayout(c, stretch=1)
         c = QVBoxLayout(); c.setSpacing(3)
-        c.addWidget(self._lab("Price"))
-        self.f_price = QDoubleSpinBox(); self.f_price.setDecimals(2); self.f_price.setRange(0, 9_999_999)
-        self.f_price.setFixedHeight(34); self.f_price.setStyleSheet(css)
+        c.addWidget(self._lab("Markup group"))
+        self.f_markup = QComboBox(); self.f_markup.setFixedHeight(34); self.f_markup.setStyleSheet(css)
+        self.f_markup.addItem("— None —", None)
+        for mg in get_groups():
+            self.f_markup.addItem(f"{mg['name']}  ({(mg['profit_margin'] or 0) * 100:.0f}%)", mg["id"])
+        c.addWidget(self.f_markup)
+        top.addLayout(c, stretch=2)
+        c = QVBoxLayout(); c.setSpacing(3)
+        c.addWidget(self._lab("Price (calculated)"))
+        self.f_price = QLineEdit(); self.f_price.setReadOnly(True); self.f_price.setFixedHeight(34)
+        self.f_price.setStyleSheet(css + f"QLineEdit{{background:{BORDER_LIGHT};}}")
         c.addWidget(self.f_price)
         top.addLayout(c, stretch=1)
         lay.addLayout(top)
+        self.price_hint = QLabel("")
+        self.price_hint.setStyleSheet(f"background:transparent;color:{MUTED};font-size:11px;border:none;")
+        lay.addWidget(self.price_hint)
+        self.f_cost.valueChanged.connect(lambda _v: self._recalc_price())
+        self.f_markup.currentIndexChanged.connect(self._on_markup_changed)
 
         disc = QHBoxLayout()
         disc.setSpacing(10)
@@ -197,15 +213,52 @@ class GroupFormDialog(QDialog):
         lay.addLayout(row)
 
     # ── fill / read ─────────────────────────────────────────────────────────
+    def _recalc_price(self):
+        self._price = markup_price(self.f_cost.value(), self.f_markup.currentData())
+        self.f_price.setText(f"{self._price:.2f}")
+        m = self.f_markup.currentData()
+        cost = self.f_cost.value()
+        if m is None:
+            self.price_hint.setText("No markup group: the price is the cost. Pick one to add a profit margin.")
+        else:
+            pct = next(((g["profit_margin"] or 0) * 100 for g in get_groups() if g["id"] == m), 0)
+            self.price_hint.setText(f"= {cost:.4f} × (1 + {pct:.0f}%) = {self._price:.2f}")
+
+    def _on_markup_changed(self, _i):
+        if not self._building:
+            self._markup_touched = True
+        self._recalc_price()
+
+    def _suggest_markup(self):
+        """Until you pick one yourself, use the markup group the ticked products share."""
+        if self._markup_touched:
+            return
+        ids = {self._product_markup.get(pid) for pid in self._ticked}
+        if len(ids) == 1 and None not in ids:
+            i = self.f_markup.findData(next(iter(ids)))
+            if i >= 0 and i != self.f_markup.currentIndex():
+                self._building = True
+                self.f_markup.setCurrentIndex(i)
+                self._building = False
+
     def _fill_from_group(self):
         if not self.group_id:
+            self._recalc_price()
             return
         g = (get_alias_group_by_id if self.kind == "alias" else get_variant_group_by_id)(self.group_id)
         if not g:
             return
         self.f_name.setText(g["name"])
+        self._building = True
         self.f_cost.setValue(float(g["cost"] or 0))
-        self.f_price.setValue(float(g["selling_price"] or 0))
+        shared = {m["group_id"] for m in self._members}
+        if len(shared) == 1 and None not in shared:
+            self.f_markup.setCurrentIndex(max(self.f_markup.findData(next(iter(shared))), 0))
+        self._building = False
+        # show the stored price as it is: it is only worked out again when you change the cost or markup
+        self._price = float(g["selling_price"] or 0)
+        self.f_price.setText(f"{self._price:.2f}")
+        self.price_hint.setText("The price is calculated from the cost and the markup group.")
         for n in (1, 2):
             d = self._disc[n]
             qty, pct, lvl = g.get(f"inline_discount{n}_qty"), g.get(f"inline_discount{n}_pct"), g.get(f"discount_level{n}_id")
@@ -237,6 +290,7 @@ class GroupFormDialog(QDialog):
         self._building = True
         self.table.setRowCount(0)
         for r in rows:
+            self._product_markup.setdefault(r["id"], r["markup_group_id"])
             i = self.table.rowCount()
             self.table.insertRow(i)
             self.table.setRowHeight(i, 32)
@@ -281,6 +335,8 @@ class GroupFormDialog(QDialog):
                     return
                 self._moves.add(pid)
             self._ticked.add(pid)
+            if self.group_id is None:
+                self._suggest_markup()
         else:
             self._ticked.discard(pid)
             self._moves.discard(pid)
@@ -305,6 +361,14 @@ class GroupFormDialog(QDialog):
             lines.append("Leaving their current group: " + ", ".join(f"{p} (from {g})" for p, g in notes["moved"]) + ".")
         if notes["stock_in"]:
             lines.append(f"{notes['stock_in']} units of the added products' own stock move into the group's shared stock.")
+        mg = self.f_markup.currentData()
+        if mg is not None:
+            final = self._ticked
+            changing = [pid for pid in final if self._product_markup.get(pid) != mg]
+            if changing:
+                lines.append(f"{_plural(len(changing), 'product')} will be put in the markup group "
+                             f"{self.f_markup.currentText().split('  (')[0]}, so the price is worked out the same "
+                             "way if you edit one of them later.")
         if notes["removed"]:
             what = "cost, price and discounts"
             lines.append(f"{_plural(notes['removed'], 'product')} taken out will become ordinary products and keep the "
@@ -331,8 +395,8 @@ class GroupFormDialog(QDialog):
                 return
         try:
             res = save_item_group(self.kind, self.group_id, self.f_name.text(), self.f_cost.value(),
-                                  self.f_price.value(), self.discounts(), add_ids, move_ids, remove_ids,
-                                  adjusted_by=self.user.get("id"))
+                                  self._price, self.discounts(), add_ids, move_ids, remove_ids,
+                                  adjusted_by=self.user.get("id"), markup_group_id=self.f_markup.currentData())
         except Exception as e:
             self.error.setText(str(e))
             self.error.setVisible(True)
