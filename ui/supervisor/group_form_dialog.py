@@ -10,8 +10,9 @@ style (it went black on some Windows PCs with Qt's own boxes).
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QColor, QPalette
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QDoubleSpinBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QAbstractItemView, QComboBox, QDialog, QDoubleSpinBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -48,7 +49,13 @@ class GroupFormDialog(QDialog):
         self.setWindowTitle(f"{'Edit' if group_id else 'New'} {self._label} group")
         self.setModal(True)
         self.resize(820, 700)
-        self.setStyleSheet(f"QDialog#groupForm{{background:{WHITE};}}")
+        # white however the platform or the app's global style paints dialogs: the dialog, its palette
+        # and a body frame that holds everything are all set (on one PC the labels sat on dark grey)
+        self.setStyleSheet(f"QDialog#groupForm{{background:{WHITE};}}QFrame#groupFormBody{{background:{WHITE};}}")
+        pal = self.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor(WHITE))
+        self.setPalette(pal)
+        self.setAutoFillBackground(True)
         self._build_ui()
         self._fill_from_group()
         self.reload_products()
@@ -68,7 +75,12 @@ class GroupFormDialog(QDialog):
                 f"selection-background-color:{AMBER_BG};selection-color:{DARK_CARD};}}")
 
     def _build_ui(self):
-        lay = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        body = QFrame()
+        body.setObjectName("groupFormBody")
+        outer.addWidget(body)
+        lay = QVBoxLayout(body)
         lay.setContentsMargins(20, 16, 20, 14)
         lay.setSpacing(10)
 

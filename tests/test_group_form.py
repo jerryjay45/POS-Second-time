@@ -399,6 +399,24 @@ class FormDialogTests(unittest.TestCase):
         self.assertIsNone(P.get_product_by_id(a)["alias_group_id"])
 
 
+class FormPaintsItsOwnBackground(unittest.TestCase):
+    def test_the_form_stays_white_when_the_app_paints_every_dialog_dark(self):
+        """A global style that makes dialogs dark grey left the labels unreadable; the form must not follow it."""
+        app = QApplication.instance()
+        old = app.styleSheet()
+        app.setStyleSheet("QDialog{background:#333333;} QWidget{background:#333333;}")
+        try:
+            dlg = GroupFormDialog("variant", None, USER)
+            dlg.show()
+            app.processEvents()
+            img = dlg.grab().toImage()
+            px = img.pixelColor(img.width() // 2, 8)       # the hint text row, away from any widget
+            self.assertGreater(px.red() + px.green() + px.blue(), 3 * 200)
+            dlg.close()
+        finally:
+            app.setStyleSheet(old)
+
+
 class TabButtonsTests(unittest.TestCase):
     def test_the_tab_has_new_and_an_edit_button_per_row_and_still_a_delete_button(self):
         g = P.save_item_group("alias", None, _name("TB"), 1.0, 2.0)["id"]
