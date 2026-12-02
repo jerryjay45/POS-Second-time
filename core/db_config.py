@@ -104,6 +104,7 @@ _DEFAULTS = {
     "receipt_header_extra":   "",           # SHARED: extra centred lines under the business details
     "receipt_footer_extra":   "",           # SHARED: extra centred lines under the footer message
     "receipt_divider":        "-",          # SHARED: divider character
+    "cash_drawer_kick_when": "before",     # "before" = open the drawer first, then print the receipt; "after" = open it once the receipt has printed
     "cash_drawer_kick_on_cash_sale": "0",  # "1" = send the cash-drawer-open pulse after a cash/split-tender sale. Sent as its own short raw job regardless of print mode — works with raw or raster receipts, as long as the drawer is wired through the receipt printer
 
     # PostgreSQL external DB (mirrors config.py but persisted here)
