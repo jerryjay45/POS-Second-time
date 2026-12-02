@@ -643,22 +643,34 @@ def cascade_variant_group_to_cases(con, variant_group_id: int) -> list[dict]:
     return affected
 
 
-def list_item_groups(kind: str, search: str = "") -> list[dict]:
+def list_item_groups(kind: str, search: str = "", limit: int | None = None, offset: int = 0) -> list[dict]:
     """The alias ('alias') or variant ('variant') groups for the Item Groups tab, by name, each with
     `members` (products in it), cost, selling_price and, for variant groups, the shared `stock`
     (None for alias groups). `search` matches part of the name, ignoring case; characters such as
-    _ and % are ordinary letters."""
+    _ and % are ordinary letters. `limit` / `offset` return one page (all of them when limit is None);
+    count_item_groups() gives the total to page through."""
     col = "alias_group_id" if kind == "alias" else "variant_group_id"
     table = "alias_groups" if kind == "alias" else "variant_groups"
     stock = "NULL" if kind == "alias" else "g.stock"
+    page = "" if limit is None else " LIMIT ? OFFSET ?"
     with _conn() as con:
         rows = con.execute(
             f"""SELECT g.id, g.name, g.cost, g.selling_price, {stock} AS stock,
                        (SELECT COUNT(*) FROM products p WHERE p.{col} = g.id) AS members
                 FROM {table} g
                 WHERE ? = '' OR instr(upper(g.name), upper(?)) > 0
-                ORDER BY g.name""", (search.strip(), search.strip())).fetchall()
+                ORDER BY g.name, g.id{page}""",
+            (search.strip(), search.strip()) + (() if limit is None else (limit, max(0, offset)))).fetchall()
         return [dict(r) for r in rows]
+
+
+def count_item_groups(kind: str, search: str = "") -> int:
+    """How many groups list_item_groups(kind, search) would return in all."""
+    table = "alias_groups" if kind == "alias" else "variant_groups"
+    with _conn() as con:
+        return con.execute(
+            f"SELECT COUNT(*) FROM {table} g WHERE ? = '' OR instr(upper(g.name), upper(?)) > 0",
+            (search.strip(), search.strip())).fetchone()[0]
 
 
 def delete_block_reason(kind: str, group_id: int) -> str | None:

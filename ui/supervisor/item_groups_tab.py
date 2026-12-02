@@ -5,17 +5,22 @@ Lists the alias and variant groups with their products, cost, price and shared s
 open one form for the group's name, cost, price and discounts and for ticking products in and out;
 Delete removes a group you no longer want. Deleting a group never deletes its products: they stay,
 with the cost, price and discounts the group gave them.
+
+The list is paged in the database like the Products tab (50 a page, Prev / Next), so it stays quick
+with thousands of groups. Typing filters it after a short pause, Enter filters at once, the X button
+clears the search and reloads, and Refresh reloads the page you are on.
 """
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from core.db_products import list_item_groups
+from core.db_products import list_item_groups, count_item_groups
 from ui.shared.group_delete import confirm_and_delete
+from ui.shared.icons import draw_icon
 from ui.supervisor.group_form_dialog import GroupFormDialog
 from ui.shared.theme import (
     AMBER, AMBER_BG, AMBER_DARK, BORDER, BORDER_LIGHT, DARK_CARD, GREEN, LABEL_TEXT, MUTED, RED, WARM_WHITE, WHITE,
@@ -24,6 +29,8 @@ from utils.currency import format_currency
 
 KINDS = (("alias", "Alias groups"), ("variant", "Variant groups"))
 COLUMNS = ("Group", "Products", "Cost", "Price", "Stock", "", "")
+PER_PAGE = 50
+SEARCH_DELAY_MS = 300          # wait for a pause in typing before searching
 
 
 class ItemGroupsTab(QWidget):
@@ -31,6 +38,11 @@ class ItemGroupsTab(QWidget):
         super().__init__(parent)
         self.user = user
         self._kind = "alias"
+        self._page = 0
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(SEARCH_DELAY_MS)
+        self._search_timer.timeout.connect(self.run_search)
         self._build_ui()
         self.load()
 
@@ -61,14 +73,29 @@ class ItemGroupsTab(QWidget):
             self._kind_btns[key] = b
         top.addSpacing(12)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Search groups by name…")
-        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("🔍  Search groups by name…")
         self.search.setFixedHeight(34)
         self.search.setStyleSheet(
             f"QLineEdit{{background:{WHITE};border:2px solid {BORDER};border-radius:7px;padding:0 10px;"
             f"font-size:13px;color:{DARK_CARD};}}QLineEdit:focus{{border-color:{AMBER};}}")
-        self.search.textChanged.connect(lambda _t: self.load())
+        self.search.textChanged.connect(lambda _t: self._search_timer.start())
+        self.search.returnPressed.connect(self.run_search)
         top.addWidget(self.search, stretch=1)
+        self.clear_btn = QPushButton()
+        self.clear_btn.setFixedSize(34, 34)
+        self.clear_btn.setIcon(draw_icon("clear", DARK_CARD, 16))
+        self.clear_btn.setToolTip("Clear the search and reload the list")
+        self.clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_btn.setStyleSheet(
+            f"QPushButton{{background:{WARM_WHITE};border:1.5px solid {BORDER};border-radius:7px;outline:none;}}"
+            f"QPushButton:hover{{border-color:{AMBER};background:{AMBER_BG};}}"
+            f"QPushButton:pressed{{background:{BORDER_LIGHT};}}")
+        self.clear_btn.clicked.connect(self.clear_search)
+        top.addWidget(self.clear_btn)
+        self.refresh_btn = self._outline_button("↻  Refresh")
+        self.refresh_btn.setToolTip("Reload the list from the database")
+        self.refresh_btn.clicked.connect(self.refresh)
+        top.addWidget(self.refresh_btn)
         self.new_btn = QPushButton("＋ New group")
         self.new_btn.setFixedHeight(34)
         self.new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -106,11 +133,43 @@ class ItemGroupsTab(QWidget):
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.empty)
 
+        pager = QHBoxLayout()
+        pager.setSpacing(8)
+        self.prev_btn = self._outline_button("← Prev")
+        self.prev_btn.setFixedWidth(80)
+        self.prev_btn.clicked.connect(self.prev_page)
+        self.page_label = QLabel("Page 1 of 1")
+        self.page_label.setStyleSheet(f"color:{MUTED};font-size:11px;border:none;")
+        self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.next_btn = self._outline_button("Next →")
+        self.next_btn.setFixedWidth(80)
+        self.next_btn.clicked.connect(self.next_page)
+        pager.addStretch()
+        pager.addWidget(self.prev_btn)
+        pager.addWidget(self.page_label)
+        pager.addWidget(self.next_btn)
+        pager.addStretch()
+        lay.addLayout(pager)
+
         self.status = QLabel("")
         self.status.setWordWrap(True)
         self.status.setStyleSheet(f"color:{GREEN};font-size:12px;font-weight:600;border:none;")
         lay.addWidget(self.status)
         self._style_kind_buttons()
+
+    @staticmethod
+    def _outline_button(text: str) -> QPushButton:
+        """The same rounded outline button the Products tab uses for Refresh / Prev / Next."""
+        b = QPushButton(text)
+        b.setFixedHeight(34)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setStyleSheet(
+            f"QPushButton{{background:transparent;color:{LABEL_TEXT};border:1.5px solid {BORDER};"
+            f"border-radius:16px;font-size:11px;font-weight:600;padding:0 14px;outline:none;}}"
+            f"QPushButton:hover{{background:{WARM_WHITE};color:{DARK_CARD};border-color:{AMBER};}}"
+            f"QPushButton:pressed{{background:{BORDER_LIGHT};}}"
+            f"QPushButton:disabled{{color:{MUTED};border-color:{BORDER_LIGHT};}}")
+        return b
 
     def _style_kind_buttons(self):
         for key, b in self._kind_btns.items():
@@ -124,13 +183,49 @@ class ItemGroupsTab(QWidget):
     # ── data ────────────────────────────────────────────────────────────────
     def set_kind(self, kind: str):
         self._kind = kind
+        self._page = 0
         self._style_kind_buttons()
         self.status.setText("")
         self.load()
 
+    def run_search(self):
+        """Search now (Enter, or the pause after typing): back to the first page."""
+        self._search_timer.stop()
+        self._page = 0
+        self.load()
+
+    def clear_search(self):
+        """The X button: empty the search box, put the cursor back in it and reload from page 1."""
+        self._search_timer.stop()
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self.search.setFocus()
+        self.status.setText("")
+        self._page = 0
+        self.load()
+
+    def refresh(self):
+        """Reload the page you are on (groups may have changed elsewhere)."""
+        self._search_timer.stop()
+        self.load()
+
+    def prev_page(self):
+        if self._page > 0:
+            self._page -= 1
+            self.load()
+
+    def next_page(self):
+        self._page += 1
+        self.load()
+
     def load(self):
-        """Reload the table for the chosen kind and search. Keeps the status line."""
-        rows = list_item_groups(self._kind, self.search.text())
+        """Reload the table for the chosen kind, search and page. Keeps the status line."""
+        search = self.search.text()
+        total = count_item_groups(self._kind, search)
+        pages = max(1, (total + PER_PAGE - 1) // PER_PAGE)
+        self._page = max(0, min(self._page, pages - 1))      # e.g. the last row of the last page was deleted
+        rows = list_item_groups(self._kind, search, limit=PER_PAGE, offset=self._page * PER_PAGE)
         self.table.setRowCount(0)
         for r in rows:
             row = self.table.rowCount()
@@ -168,6 +263,9 @@ class ItemGroupsTab(QWidget):
             edit.clicked.connect(lambda _=False, gid=r["id"]: self.edit_group(gid))
             self.table.setCellWidget(row, 6, edit)
         label = dict(KINDS)[self._kind].lower()
+        self.page_label.setText(f"Page {self._page + 1} of {pages}  ({_count_text(total, bool(search.strip()))})")
+        self.prev_btn.setEnabled(self._page > 0)
+        self.next_btn.setEnabled(self._page < pages - 1)
         if rows:
             self.empty.setText("")
         elif self.search.text().strip():
@@ -205,6 +303,14 @@ class ItemGroupsTab(QWidget):
         if confirm_and_delete(self, self._kind, group_id, name):
             self.status.setText(f"Deleted the {self._kind} group {name}.")
             self.load()
+
+
+def _count_text(total: int, searching: bool) -> str:
+    """'1 group', '120 groups', or while searching '1 group matches', '12 groups match'."""
+    noun = "group" if total == 1 else "groups"
+    if not searching:
+        return f"{total} {noun}"
+    return f"{total} {noun} {'matches' if total == 1 else 'match'}"
 
 
 def _qcolor(hex_color: str):
