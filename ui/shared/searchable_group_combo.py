@@ -305,30 +305,8 @@ class SearchableGroupCombo(QWidget):
             return
         name = item.text()
         self._popup.hide()
-        u = group_usage(self._type, gid)
-        kind = self._type
-        lines = [f"Delete the {kind} group {name}?"]
-        if u["members"]:
-            lines.append(f"{u['members']} product{'s' if u['members'] != 1 else ''} in it will become "
-                         "ordinary products and keep the group's current cost and price.")
-        else:
-            lines.append("No products are in it.")
-        if kind == "variant" and u["stock"]:
-            lines.append(f"Its shared stock of {u['stock']} will be lost: the products go back to their own "
-                         "stock, which starts at 0, so count and enter it again afterwards.")
-        if u["cases"]:
-            lines.append(f"{u['cases']} case{'s' if u['cases'] != 1 else ''} made of the whole group "
-                         "will stay, but no longer follow any group.")
-        box = QMessageBox(self); box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle(f"Delete {kind} group"); box.setText("\n\n".join(lines))
-        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        box.setDefaultButton(QMessageBox.StandardButton.No)
-        if box.exec() != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            (delete_alias_group if kind == "alias" else delete_variant_group)(gid)
-        except Exception as e:
-            QMessageBox.critical(self, "Couldn't delete", str(e))
+        from ui.shared.group_delete import confirm_and_delete
+        if not confirm_and_delete(self, self._type, gid, name):
             return
         if gid == self._selected_id:
             self.set_value(None)

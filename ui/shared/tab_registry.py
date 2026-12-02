@@ -57,6 +57,8 @@ AREAS: tuple[Area, ...] = (
              lambda w: w._load_products(w._pg_search)),
         Page("stock", "📊  Stock", "_build_stock_tab",
              lambda w: w._lazy.page("stock")._refresh_all()),
+        Page("itemgroups", "🗂  Item Groups", "_build_item_groups_tab",
+             lambda w: w._lazy.page("itemgroups").load()),
         Page("pricetags", "🏷  Price Tags", "_build_price_tag_tab",
              lambda w: w._lazy.page("pricetags")._load_table()),
         Page("quickkeys", "⌨  Quick Keys", "_build_quickkeys_tab"),

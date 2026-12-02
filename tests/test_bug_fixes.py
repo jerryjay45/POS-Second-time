@@ -123,7 +123,8 @@ class DeletingGroups(unittest.TestCase):
         vg = P.add_variant_group(f"DEL VG {_bc()}", 1.25, 2.00, 30)
         a = P.save_product(None, dict(barcode=_bc(), name="A", cost=0.0, selling_price=0.0,
                                       gct_applicable=1, variant_group_id=vg))["id"]
-        self.assertEqual(P.group_usage("variant", vg), {"members": 1, "stock": 30, "cases": 0})
+        u = P.group_usage("variant", vg)
+        self.assertEqual((u["members"], u["stock"], u["cases"]), (1, 30, 0))
         P.delete_variant_group(vg)
         p = P.get_product_by_id(a)
         self.assertIsNone(p["variant_group_id"])
@@ -138,21 +139,6 @@ class DeletingGroups(unittest.TestCase):
         p = P.get_product_by_id(a)
         self.assertIsNone(p["alias_group_id"])
         self.assertEqual((p["effective_cost"], p["effective_selling_price"]), (0.50, 1.00))
-
-    def test_cases_made_of_the_whole_group_stay_as_cases(self):
-        vg = P.add_variant_group(f"DEL CASE {_bc()}", 1.00, 1.80, 10)
-        P.save_product(None, dict(barcode=_bc(), name="M", cost=0.0, selling_price=0.0,
-                                  gct_applicable=1, variant_group_id=vg))
-        m = P.get_variant_group_by_id(vg)
-        case = P.save_product(None, dict(barcode=_bc(), name="MIX", cost=0.0, selling_price=0.0, gct_applicable=1),
-                              {"kind": "add_group_case", "variant_group_id": vg, "units": 6,
-                               "case_barcode": _bc(), "case_name": "MIX 6", "case_price_mode": "markup"}
-                              )["created_id"]
-        self.assertEqual(P.group_usage("variant", vg)["cases"], 1)
-        P.delete_variant_group(vg)
-        c = P.get_product_by_id(case)
-        self.assertEqual((c["is_case"], c["case_variant_group_id"]), (1, None))
-        self.assertEqual(c["cost"], 6.00)
 
     def test_the_picker_deletes_the_highlighted_group_after_asking(self):
         vg = P.add_variant_group(f"PICK {_bc()}", 1.0, 1.8, 0)

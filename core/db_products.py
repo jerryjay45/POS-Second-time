@@ -507,34 +507,56 @@ def cascade_alias_group_to_cases(con, alias_group_id: int) -> list[dict]:
 
 
 def _release_members(con, col: str, table: str, group_id: int):
-    """Before a group goes, copy its cost and price onto its members so what the till charges
-    doesn't change (a member's own columns can be stale while the group is the authority)."""
-    g = con.execute(f"SELECT cost, selling_price FROM {table} WHERE id = ?", (group_id,)).fetchone()
-    if g:
+    """Before a group goes, copy what it gave its members onto them so what the till charges
+    doesn't change: its cost and price (a member's own columns can be stale while the group is the
+    authority) and its discounts. A discount slot is copied as a whole (level and the typed
+    quantity / percent), and only when the group actually has one in that slot."""
+    g = con.execute(
+        f"""SELECT cost, selling_price, discount_level1_id, discount_level2_id,
+                   inline_discount1_qty, inline_discount1_pct,
+                   inline_discount2_qty, inline_discount2_pct
+            FROM {table} WHERE id = ?""", (group_id,)).fetchone()
+    if not g:
+        return
+    con.execute(
+        f"""UPDATE products SET cost = CASE WHEN ? > 0 THEN ? ELSE cost END,
+                   selling_price = CASE WHEN ? > 0 THEN ? ELSE selling_price END
+            WHERE {col} = ? AND is_case = 0""",
+        (g["cost"], g["cost"], g["selling_price"], g["selling_price"], group_id))
+    for n in ("1", "2"):
+        lvl, qty, pct = (g[f"discount_level{n}_id"], g[f"inline_discount{n}_qty"], g[f"inline_discount{n}_pct"])
+        if lvl is None and qty is None and pct is None:
+            continue
         con.execute(
-            f"""UPDATE products SET cost = CASE WHEN ? > 0 THEN ? ELSE cost END,
-                       selling_price = CASE WHEN ? > 0 THEN ? ELSE selling_price END
-                WHERE {col} = ? AND is_case = 0""",
-            (g["cost"], g["cost"], g["selling_price"], g["selling_price"], group_id))
+            f"""UPDATE products SET discount_level{n}_id = ?, inline_discount{n}_qty = ?,
+                       inline_discount{n}_pct = ?
+                WHERE {col} = ? AND is_case = 0""", (lvl, qty, pct, group_id))
 
 
 def group_usage(kind: str, group_id: int) -> dict:
     """What deleting an alias ('alias') or variant ('variant') group would touch, for a confirmation:
     {'members': products in it, 'stock': a variant group's shared stock, 'cases': cases made of the
-    whole group}."""
+    whole group, 'case_names': their names, 'has_discounts': the group has a discount its members
+    would take with them}."""
     col = "alias_group_id" if kind == "alias" else "variant_group_id"
+    table = "alias_groups" if kind == "alias" else "variant_groups"
     with _conn() as con:
         members = con.execute(f"SELECT COUNT(*) FROM products WHERE {col} = ?", (group_id,)).fetchone()[0]
+        g = con.execute(f"SELECT * FROM {table} WHERE id = ?", (group_id,)).fetchone()
+        has_disc = bool(g) and any(g[k] is not None for k in (
+            "discount_level1_id", "discount_level2_id", "inline_discount1_qty", "inline_discount1_pct",
+            "inline_discount2_qty", "inline_discount2_pct"))
         if kind == "alias":
-            return {"members": members, "stock": 0, "cases": 0}
-        g = con.execute("SELECT stock FROM variant_groups WHERE id = ?", (group_id,)).fetchone()
-        cases = con.execute("SELECT COUNT(*) FROM products WHERE case_variant_group_id = ?", (group_id,)).fetchone()[0]
-        return {"members": members, "stock": (g["stock"] if g else 0) or 0, "cases": cases}
+            return {"members": members, "stock": 0, "cases": 0, "case_names": [], "has_discounts": has_disc}
+        names = [r[0] for r in con.execute(
+            "SELECT name FROM products WHERE case_variant_group_id = ? ORDER BY name", (group_id,))]
+        return {"members": members, "stock": ((g["stock"] if g else 0) or 0), "cases": len(names),
+                "case_names": names, "has_discounts": has_disc}
 
 
 def delete_alias_group(group_id: int):
     """Delete an alias group. Its members become ordinary products that keep the group's current
-    cost and price (their discounts are their own again)."""
+    cost, price and discounts."""
     with _conn() as con:
         _release_members(con, "alias_group_id", "alias_groups", group_id)
         con.execute("DELETE FROM alias_groups WHERE id = ?", (group_id,))
@@ -614,12 +636,46 @@ def cascade_variant_group_to_cases(con, variant_group_id: int) -> list[dict]:
     return affected
 
 
+def list_item_groups(kind: str, search: str = "") -> list[dict]:
+    """The alias ('alias') or variant ('variant') groups for the Item Groups tab, by name, each with
+    `members` (products in it), cost, selling_price and, for variant groups, the shared `stock`
+    (None for alias groups). `search` matches part of the name, ignoring case; characters such as
+    _ and % are ordinary letters."""
+    col = "alias_group_id" if kind == "alias" else "variant_group_id"
+    table = "alias_groups" if kind == "alias" else "variant_groups"
+    stock = "NULL" if kind == "alias" else "g.stock"
+    with _conn() as con:
+        rows = con.execute(
+            f"""SELECT g.id, g.name, g.cost, g.selling_price, {stock} AS stock,
+                       (SELECT COUNT(*) FROM products p WHERE p.{col} = g.id) AS members
+                FROM {table} g
+                WHERE ? = '' OR instr(upper(g.name), upper(?)) > 0
+                ORDER BY g.name""", (search.strip(), search.strip())).fetchall()
+        return [dict(r) for r in rows]
+
+
+def delete_block_reason(kind: str, group_id: int) -> str | None:
+    """Why this group cannot be deleted right now, or None if it can. Only a variant group that a
+    case is made of is blocked: the case would be left with no stock to sell from."""
+    if kind != "variant":
+        return None
+    cases = group_usage("variant", group_id)["case_names"]
+    if not cases:
+        return None
+    one = len(cases) == 1
+    return (f"This group is the variant group of the case{'' if one else 's'} {', '.join(cases)}. "
+            f"Open {'the case' if one else 'each case'} in Products and choose a different variant group "
+            "(or delete it), then delete this group.")
+
+
 def delete_variant_group(group_id: int):
     """Delete a variant group. Members become ordinary products that keep the group's current
-    cost and price; cases made of the whole group stay as cases with no parent.
-    NOTE: their stock resets to 0 (products.stock default) since stock lived
-    only on the group — caller should warn the user and prompt a manual
-    stock adjustment after deletion."""
+    cost, price and discounts. Refused (ValueError) while a case is made of the whole group.
+    NOTE: members' stock resets to 0 since stock lived only on the group; the caller should warn
+    the user to count it again afterwards."""
+    why = delete_block_reason("variant", group_id)
+    if why:
+        raise ValueError(why)
     with _conn() as con:
         _release_members(con, "variant_group_id", "variant_groups", group_id)
         con.execute("DELETE FROM variant_groups WHERE id = ?", (group_id,))
