@@ -121,6 +121,11 @@ class PrinterSetupTab(QWidget):
 
         self.r_drawer = make_checkbox("Open the cash drawer on cash / split-tender sales", False)
         lay.addWidget(self.r_drawer)
+        self.r_drawer_when = QComboBox()
+        self.r_drawer_when.addItem("Open it before the receipt prints", "before")
+        self.r_drawer_when.addItem("Open it after the receipt has printed", "after")
+        self.r_drawer_when.setStyleSheet(_INPUT)
+        lay.addWidget(self.r_drawer_when)
         lay.addWidget(_hint("The drawer must be plugged into the receipt printer."))
         test_r = _btn("Print test receipt")
         test_r.clicked.connect(self._test_receipt)
@@ -207,6 +212,8 @@ class PrinterSetupTab(QWidget):
             self.r_width.setCurrentIndex(max(0, self.r_width.findData(closest)))
             self.r_copies.setValue(PT._int(cfg_get("receipt_copies", "1"), 1, 5, 1))
             self.r_drawer.setChecked(cfg_get("cash_drawer_kick_on_cash_sale", "0").strip() == "1")
+            self.r_drawer_when.setCurrentIndex(
+                1 if cfg_get("cash_drawer_kick_when", "before").strip() == "after" else 0)
             s = PT.load_settings()
             self.p_enabled.setChecked(s["pickup_enabled"] == "1")
             self.p_printer.setEditText(s["pickup_printer_name"])
@@ -219,7 +226,7 @@ class PrinterSetupTab(QWidget):
 
     def _receipt_state(self):
         return (self.r_printer.currentText().strip(), self.r_width.currentData(),
-                self.r_copies.value(), self.r_drawer.isChecked())
+                self.r_copies.value(), self.r_drawer.isChecked(), self.r_drawer_when.currentData())
 
     def _pickup_state(self):
         return (self.p_enabled.isChecked(), self.p_printer.currentText().strip(), self.p_copies.value())
@@ -281,7 +288,8 @@ class PrinterSetupTab(QWidget):
         return {"receipt_printer_name": self.r_printer.currentText().strip(),
                 "receipt_paper_width_mm": str(self.r_width.currentData()),
                 "receipt_copies": str(self.r_copies.value()),
-                "cash_drawer_kick_on_cash_sale": "1" if self.r_drawer.isChecked() else "0"}
+                "cash_drawer_kick_on_cash_sale": "1" if self.r_drawer.isChecked() else "0",
+                "cash_drawer_kick_when": str(self.r_drawer_when.currentData())}
 
     def _pickup_values(self) -> dict[str, str]:
         return {"pickup_enabled": "1" if self.p_enabled.isChecked() else "0",

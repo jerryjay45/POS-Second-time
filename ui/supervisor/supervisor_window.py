@@ -1318,6 +1318,10 @@ class SupervisorWindow(BaseWindow):
         from ui.supervisor.stock_tab import StockTab
         return StockTab(self.user, parent=self)
 
+    def _build_item_groups_tab(self):
+        from ui.supervisor.item_groups_tab import ItemGroupsTab
+        return ItemGroupsTab(self.user, parent=self)
+
     def _build_price_tag_tab(self):
         from ui.supervisor.price_tag_tab import PriceTagTab
         return PriceTagTab(self.user, parent=self)

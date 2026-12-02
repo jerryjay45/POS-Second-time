@@ -45,6 +45,7 @@ LABELS = {
     "receipt_left_margin": "Left margin", "receipt_feed_lines": "Paper feed after receipt",
     "receipt_form_feed": "Form feed", "receipt_printer_escpos": "ESC/POS formatting",
     "receipt_printer_has_cutter": "Automatic cutter", "cash_drawer_kick_on_cash_sale": "Cash drawer",
+    "cash_drawer_kick_when": "Cash drawer opens",
     "receipt_copies": "Copies", "receipt_show_address": "Show address",
     "receipt_show_phone": "Show phone", "receipt_show_trn": "Show TRN",
     "receipt_show_cashier": "Show cashier", "receipt_header_extra": "Extra header lines",
@@ -174,6 +175,11 @@ class ReceiptDesignerTab(QWidget):
         bl.addWidget(self.mode_combo)
         self.drawer_cb = make_checkbox("Open the cash drawer on cash / split-tender sales", False)
         bl.addWidget(self.drawer_cb)
+        self.drawer_when_combo = QComboBox()
+        self.drawer_when_combo.addItem("Open it before the receipt prints", "before")
+        self.drawer_when_combo.addItem("Open it after the receipt has printed", "after")
+        self.drawer_when_combo.setStyleSheet(_INPUT)
+        bl.addWidget(self.drawer_when_combo)
         bl.addWidget(_hint("The drawer must be plugged into the receipt printer. It opens with its own "
                            "short command, so it works in Raw and Raster mode, with or without "
                            "ESC/POS formatting."))
@@ -335,6 +341,7 @@ class ReceiptDesignerTab(QWidget):
                     self.font_combo.currentIndexChanged, self.heading_combo.currentIndexChanged,
                     self.total_combo.currentIndexChanged, self.raster_pt_spin.valueChanged):
             sig.connect(self._update_adv_summary)
+        self.drawer_when_combo.currentIndexChanged.connect(self._changed)
         for cb in (self.escpos_cb, self.cutter_cb, self.drawer_cb, self.feed_cb, self.ff_cb,
                    self.addr_cb, self.phone_cb, self.trn_cb, self.cashier_cb):
             cb.toggled.connect(self._changed)
@@ -357,6 +364,7 @@ class ReceiptDesignerTab(QWidget):
         v.update({
             "receipt_copies": str(self.copies_spin.value()),
             "cash_drawer_kick_on_cash_sale": "1" if self.drawer_cb.isChecked() else "0",
+            "cash_drawer_kick_when": str(self.drawer_when_combo.currentData()),
             "receipt_printer_name": self.printer_combo.currentText().strip(),
             "receipt_printer_mode": self.mode_combo.currentData(),
             "receipt_paper_width_mm": str(self.width_combo.currentData()),
@@ -408,6 +416,7 @@ class ReceiptDesignerTab(QWidget):
             self.escpos_cb.setChecked(g("receipt_printer_escpos") == "1")
             self.cutter_cb.setChecked(g("receipt_printer_has_cutter") != "0")
             self.drawer_cb.setChecked(g("cash_drawer_kick_on_cash_sale") == "1")
+            self.drawer_when_combo.setCurrentIndex(1 if g("cash_drawer_kick_when") == "after" else 0)
             ok, n, _ = RL.validate_value("receipt_copies", g("receipt_copies"))
             self.copies_spin.setValue(int(n) if ok and n else 1)
             self.addr_cb.setChecked(g("receipt_show_address") != "0")

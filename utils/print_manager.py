@@ -149,22 +149,36 @@ def _prepare_print(text: str, lines: list | None, copies: int | None = None):
     return ThermalPrinter.from_config(copies), build
 
 
-def _send_to_printer(printer, text: str, build, cash_drawer: bool):
+def _drawer_when(enabled: bool):
+    """The `cash_drawer` argument for a print: False (no kick), "before" or "after" the receipt.
+    Reads the settings, so call it on the GUI thread. "before" is the default: the cashier can take the
+    money out while the receipt prints, instead of waiting for the whole receipt first."""
+    if not enabled:
+        return False
+    from core.db_config import get as cfg_get
+    return "after" if cfg_get("cash_drawer_kick_when", "before").strip() == "after" else "before"
+
+
+def _send_to_printer(printer, text: str, build, cash_drawer):
     """The slow half: build the bytes and talk to the printer / OS spooler.
     Raises PrinterError. Touches no GUI and no database, so it is safe to run
-    on a worker thread."""
+    on a worker thread. `cash_drawer` is False, "before", "after" (or True, meaning "after")."""
     data = build() if build else None      # None -> python-escpos missing -> plain text
     with printer as p:
-        if data is not None:
-            p.print_bytes(data)
-        else:
-            p.print_text(text)
-
-        if cash_drawer:
+        def kick():
             try:
                 p.kick_drawer()
             except Exception as e:
                 print(f"[PrintManager] Drawer kick failed (receipt still printed): {e}")
+
+        if cash_drawer == "before":
+            kick()                          # first, so the drawer is open while the receipt prints
+        if data is not None:
+            p.print_bytes(data)
+        else:
+            p.print_text(text)
+        if cash_drawer and cash_drawer != "before":
+            kick()
 
 
 def _auto_print(text: str, parent=None, lines: list | None = None,
@@ -370,7 +384,7 @@ def print_receipt(receipt: dict, parent=None) -> bool:
         _save_text([cashier_folder, "transactions"],
                    f"receipt_{_safe_num(receipt['receipt_number'])}_{_stamp()}.txt", text)
 
-        cash_drawer = (
+        cash_drawer = _drawer_when(
             cfg_get("cash_drawer_kick_on_cash_sale", "0").strip() == "1"
             and receipt["payment_method"] in ("cash", "split")
         )
@@ -615,7 +629,7 @@ def print_test_receipt(parent=None, kind: str = "sale") -> bool:
     from utils.receipt_samples import preview_lines
     try:
         biz, currency = _get_biz_and_currency()
-        kick = kind == "sale" and cfg_get("cash_drawer_kick_on_cash_sale", "0").strip() == "1"
+        kick = _drawer_when(kind == "sale" and cfg_get("cash_drawer_kick_on_cash_sale", "0").strip() == "1")
         return print_lines(preview_lines(kind, biz, currency), parent, cash_drawer=kick)
     except Exception as e:
         print(f"[PrintManager] print_test_receipt error: {e}")

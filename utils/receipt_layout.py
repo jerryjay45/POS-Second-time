@@ -41,6 +41,7 @@ HARDWARE_DEFAULTS: dict[str, str] = {
     "receipt_raster_font_pt":        "",     # raster mode: "" = fit the columns automatically
     "receipt_printer_has_cutter":    "0",
     "cash_drawer_kick_on_cash_sale": "0",
+    "cash_drawer_kick_when":         "before",   # "before" the receipt prints | "after" it has printed
     "receipt_copies":                "1",
 }
 
@@ -79,6 +80,7 @@ SPEC: dict[str, tuple] = {
     "receipt_total_size":            ("choice", TOTAL_SIZES),
     "receipt_printer_has_cutter":    ("bool",),
     "cash_drawer_kick_on_cash_sale": ("bool",),
+    "cash_drawer_kick_when":         ("choice", ["before", "after"]),
     "receipt_copies":                ("int", 1, 5),
     "receipt_show_address":          ("bool",),
     "receipt_show_phone":            ("bool",),
