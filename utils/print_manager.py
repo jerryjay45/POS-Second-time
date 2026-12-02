@@ -82,6 +82,15 @@ def _cashier_folder_by_user_id(user_id: int | None) -> str:
     return _UNKNOWN_CASHIER
 
 
+def _with_cashier_name(receipt: dict) -> dict:
+    """A receipt that has no cashier_name (one that came from a list or a join rather than
+    get_receipt_by_id) gets it from its user_id, so the printed 'Cashier:' line is never missing."""
+    if receipt and not receipt.get("cashier_name") and receipt.get("user_id") is not None:
+        from core.db_checkout import cashier_name_for
+        receipt = {**receipt, "cashier_name": cashier_name_for(receipt["user_id"])}
+    return receipt
+
+
 def _save_text(subdirs: list[str], filename: str, text: str):
     """Save a .txt copy under receipts/<subdirs...>/filename."""
     folder = os.path.join(RECEIPT_DIR, *subdirs)
@@ -354,6 +363,7 @@ def print_receipt(receipt: dict, parent=None) -> bool:
         from core.db_config import get as cfg_get
         from utils.receipt_formatter import format_sale, format_sale_lines
         biz, currency = _get_biz_and_currency()
+        receipt = _with_cashier_name(receipt)
         lines = _finalize(format_sale_lines(receipt, biz, currency))
         text  = "\n".join(t for t, _k in lines)
         cashier_folder = _cashier_folder_by_user_id(receipt.get("user_id"))
@@ -389,6 +399,7 @@ def print_pickup(receipt: dict, test: bool = False) -> bool:
         from utils.pickup_ticket import (load_settings, is_active, _int,
                                          format_pickup_lines, order_number)
         s = load_settings()
+        receipt = _with_cashier_name(receipt)
         if not (test and s["pickup_printer_name"].strip()) and not is_active(s):
             return False
 
@@ -490,7 +501,7 @@ def print_session(session: dict, report_type: str = "full",
             session_voided_receipts, get_session_receipts,
             get_receipt_by_id,
         )
-        from core.db_users import get_user_by_id, get_session_by_id
+        from core.db_users import get_user_by_id, get_session_by_id, session_label
         from core.cash_drawer import session_cash_summary
 
         biz, currency = _get_biz_and_currency()
@@ -527,7 +538,7 @@ def print_session(session: dict, report_type: str = "full",
         cashier_folder = _cashier_folder_by_user_id(session.get("user_id"))
         report_folder  = _safe_folder_name(report_type)
         _save_text([cashier_folder, "sessions", report_folder],
-                   f"session_{session['id']:04d}_{report_type}_{_stamp()}.txt", text)
+                   f"session_{session_label(session)}_{report_type}_{_stamp()}.txt", text)
         # The report's own copy count (the Print dialog's spinner) - NOT the "copies per
         # sale" setting, which is for sale receipts.
         return _dialog_print(text, parent, lines=lines, copies=copies)

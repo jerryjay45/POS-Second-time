@@ -15,8 +15,8 @@ from ui.shared.theme import (
     GREEN, LABEL_TEXT, MUTED, RED, WARM_WHITE, WHITE
 )
 from core.db_products import (
-    get_alias_groups, add_alias_group,
-    get_variant_groups, add_variant_group,
+    get_alias_groups, add_alias_group, delete_alias_group,
+    get_variant_groups, add_variant_group, delete_variant_group, group_usage,
 )
 
 
@@ -61,6 +61,8 @@ class SearchableGroupCombo(QWidget):
         # ── Trigger button (looks like a combobox) ────────────────────
         self._trigger = QPushButton("— None —")
         self._trigger.setFixedHeight(34)
+        # inside a dialog an auto-default button would swallow Enter pressed in any text field
+        self._trigger.setAutoDefault(False); self._trigger.setDefault(False)
         self._trigger.setCursor(Qt.CursorShape.PointingHandCursor)
         self._trigger.setStyleSheet(f"""
             QPushButton {{
@@ -169,6 +171,21 @@ class SearchableGroupCombo(QWidget):
         """)
         self._new_btn.clicked.connect(self._create_new_group)
         pl.addWidget(self._new_btn)
+
+        # "Delete" acts on the group highlighted in the list
+        self._del_btn = QPushButton("🗑  Delete the highlighted group…")
+        self._del_btn.setFixedHeight(28); self._del_btn.setEnabled(False)
+        self._del_btn.setAutoDefault(False); self._del_btn.setDefault(False)
+        self._del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._del_btn.setStyleSheet(f"""
+            QPushButton {{ background: transparent; border: none; color: {RED};
+                           font-size: 12px; font-weight: 600; text-align: left; padding: 0 4px; }}
+            QPushButton:disabled {{ color: {MUTED}; font-weight: 400; }}
+        """)
+        self._del_btn.clicked.connect(self._delete_highlighted)
+        self._list.currentItemChanged.connect(lambda cur, _prev: self._del_btn.setEnabled(
+            cur is not None and cur.data(Qt.ItemDataRole.UserRole) is not None))
+        pl.addWidget(self._del_btn)
 
         self._popup.setFixedWidth(300)
         self._refresh_list()
@@ -279,6 +296,44 @@ class SearchableGroupCombo(QWidget):
         self._update_trigger_style(selected=True)
         self._popup.hide()
         self.selectionChanged.emit(gid, name)
+
+    def _delete_highlighted(self):
+        """Remove the group highlighted in the list, after saying what it will do."""
+        item = self._list.currentItem()
+        gid = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if gid is None:
+            return
+        name = item.text()
+        self._popup.hide()
+        u = group_usage(self._type, gid)
+        kind = self._type
+        lines = [f"Delete the {kind} group {name}?"]
+        if u["members"]:
+            lines.append(f"{u['members']} product{'s' if u['members'] != 1 else ''} in it will become "
+                         "ordinary products and keep the group's current cost and price.")
+        else:
+            lines.append("No products are in it.")
+        if kind == "variant" and u["stock"]:
+            lines.append(f"Its shared stock of {u['stock']} will be lost: the products go back to their own "
+                         "stock, which starts at 0, so count and enter it again afterwards.")
+        if u["cases"]:
+            lines.append(f"{u['cases']} case{'s' if u['cases'] != 1 else ''} made of the whole group "
+                         "will stay, but no longer follow any group.")
+        box = QMessageBox(self); box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(f"Delete {kind} group"); box.setText("\n\n".join(lines))
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            (delete_alias_group if kind == "alias" else delete_variant_group)(gid)
+        except Exception as e:
+            QMessageBox.critical(self, "Couldn't delete", str(e))
+            return
+        if gid == self._selected_id:
+            self.set_value(None)
+            self.selectionChanged.emit(None, "")
+        self._refresh_list()
 
     def _update_trigger_style(self, selected: bool):
         color = DARK_CARD if selected else MUTED

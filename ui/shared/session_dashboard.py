@@ -329,7 +329,7 @@ class SessionHistoryDialog(QDialog):
         lay = QVBoxLayout(self); lay.setContentsMargins(14, 12, 14, 12); lay.setSpacing(8)
 
         row = QHBoxLayout(); row.setSpacing(8)
-        self.f_num  = QLineEdit(); self.f_num.setPlaceholderText("Session #")
+        self.f_num  = QLineEdit(); self.f_num.setPlaceholderText("Session # (e.g. 7 or C02-0007)")
         self.f_from = QLineEdit(); self.f_from.setPlaceholderText("From  YYYY-MM-DD")
         self.f_to   = QLineEdit(); self.f_to.setPlaceholderText("To  YYYY-MM-DD")
         for f in (self.f_num, self.f_from, self.f_to):
@@ -368,7 +368,7 @@ class SessionHistoryDialog(QDialog):
         self._load_page(first=True)
 
     def _load_page(self, first=False):
-        from core.db_users import get_sessions_page
+        from core.db_users import get_sessions_page, session_label
         # Default view: the last 30 sessions, newest first (paged).
         rows = get_sessions_page(self.user_id, self.PAGE, self._offset,
                                  self.f_from.text().strip(), self.f_to.text().strip(),
@@ -376,7 +376,7 @@ class SessionHistoryDialog(QDialog):
         self._offset += len(rows)
         for s in rows:
             i = self.table.rowCount(); self.table.insertRow(i); self.table.setRowHeight(i, 34)
-            num = QTableWidgetItem(f"#{s['id']:05d}"); num.setData(Qt.ItemDataRole.UserRole, s["id"])
+            num = QTableWidgetItem(session_label(s)); num.setData(Qt.ItemDataRole.UserRole, s["id"])
             stat = QTableWidgetItem("Active" if s["status"] == "open" else "Closed")
             stat.setForeground(QColor(GREEN if s["status"] == "open" else MUTED))
             for c, it in enumerate([

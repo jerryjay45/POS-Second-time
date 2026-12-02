@@ -632,7 +632,8 @@ class CashierWindow(BaseWindow):
 
         now    = QDateTime.currentDateTime().toString("dd MMM yyyy  hh:mm AP")
         action = "resumed" if self._resuming else "started"
-        msg = QLabel(f"Session #{self._session_id:04d} {action}  ·  {now}")
+        from core.db_users import get_session_label
+        msg = QLabel(f"Session {get_session_label(self._session_id)} {action}  ·  {now}")
         msg.setStyleSheet(f"color:white;font-size:12px;font-weight:500;background:transparent;")
 
         pl.addWidget(icon); pl.addWidget(msg, stretch=1)
@@ -1417,7 +1418,8 @@ class CashierWindow(BaseWindow):
         banner.setFixedSize(340, 48)
         bl = QHBoxLayout(banner)
         bl.setContentsMargins(14, 0, 14, 0)
-        lbl = QLabel(f"✓  Session #{self._session_id:04d} opened — you can now process sales")
+        from core.db_users import get_session_label
+        lbl = QLabel(f"✓  Session {get_session_label(self._session_id)} opened — you can now process sales")
         lbl.setStyleSheet("color:white;font-size:11px;font-weight:600;background:transparent;")
         bl.addWidget(lbl)
         # y=100 clears BOTH the 44px topbar and the 50px search/checkout

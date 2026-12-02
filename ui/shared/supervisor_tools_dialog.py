@@ -148,7 +148,8 @@ class SupervisorToolsDialog(QDialog):
         elif not self._carts_empty:
             self.status.setText("Carts still have items: finish or clear them before ending the shift.")
         else:
-            self.status.setText(f"Session #{s['id']:05d} · opened {str(s['opened_at'])[:16]}")
+            from core.db_users import session_label
+            self.status.setText(f"Session {session_label(s)} · opened {str(s['opened_at'])[:16]}")
 
         done = _btn("Done"); done.setAutoDefault(False); done.clicked.connect(self.accept)
         row = QHBoxLayout(); row.addStretch(); row.addWidget(done)
