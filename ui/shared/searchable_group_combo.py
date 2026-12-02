@@ -270,12 +270,9 @@ class SearchableGroupCombo(QWidget):
     def _create_new_group(self):
         name = self._search.text().strip()
         if not name:
-            from PyQt6.QtWidgets import QInputDialog
-            name, ok = QInputDialog.getText(
-                self, f"New {self._type.capitalize()} Group",
-                "Group name:"
-            )
-            if not ok or not name.strip():
+            from ui.shared.name_dialog import ask_name
+            name = ask_name(self, f"New {self._type} group")
+            if not name:
                 return
             name = name.strip().upper()
         # Check for duplicate — also guards against the UNIQUE constraint
