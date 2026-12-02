@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     closed_at   TEXT    DEFAULT NULL,
     total_sales REAL    NOT NULL DEFAULT 0.0,
     status      TEXT    NOT NULL DEFAULT 'open'
-                        CHECK(status IN ('open','closed'))
+                        CHECK(status IN ('open','closed')),
+    cashier_seq INTEGER DEFAULT NULL      -- this cashier's 1st, 2nd, 3rd... session
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_username ON users(username COLLATE NOCASE);
@@ -144,6 +145,15 @@ def init_db():
                          ("counted_at",   "TEXT DEFAULT NULL")):
             if col not in cols:
                 con.execute(f"ALTER TABLE sessions ADD COLUMN {col} {ddl}")
+        # Each cashier's sessions are numbered 1, 2, 3... (the shown number is session_label());
+        # `id` stays the program-wide key everything else points at. Existing sessions are
+        # numbered in the order they were opened.
+        if "cashier_seq" not in cols:
+            con.execute("ALTER TABLE sessions ADD COLUMN cashier_seq INTEGER DEFAULT NULL")
+        con.execute("""UPDATE sessions SET cashier_seq =
+                         (SELECT COUNT(*) FROM sessions s2 WHERE s2.user_id = sessions.user_id AND s2.id <= sessions.id)
+                       WHERE cashier_seq IS NULL""")
+        con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_user_seq ON sessions(user_id, cashier_seq)")
         # Safe drops share the paid-outs table; older copies of it have no kind column.
         po_cols = {r[1] for r in con.execute("PRAGMA table_info(session_paid_outs)")}
         if po_cols and "kind" not in po_cols:
@@ -288,10 +298,17 @@ def open_session(user_id: int, opened_by: int = None, float_amount: float = None
     if float_amount is not None:
         float_amount = round(float(float_amount), 2)
     with _conn() as con:
-        cur = con.execute(
-            "INSERT INTO sessions (user_id, opened_by, float_amount) VALUES (?, ?, ?)",
-            (user_id, opened_by, float_amount)
-        )
+        for attempt in range(3):          # two tills opening this cashier's session at once can collide
+            try:
+                cur = con.execute(
+                    "INSERT INTO sessions (user_id, opened_by, float_amount, cashier_seq) VALUES (?, ?, ?, "
+                    "(SELECT COALESCE(MAX(cashier_seq), 0) + 1 FROM sessions WHERE user_id = ?))",
+                    (user_id, opened_by, float_amount, user_id)
+                )
+                break
+            except sqlite3.IntegrityError:
+                if attempt == 2:
+                    raise
         con.commit()
         return cur.lastrowid
 
@@ -506,6 +523,22 @@ def count_drawer_opens(session_id: int) -> int:
         return con.execute("SELECT COUNT(*) FROM drawer_opens WHERE session_id = ?",
                            (session_id,)).fetchone()[0]
 
+def session_label(session: dict | None) -> str:
+    """The session number people see and print: the cashier's id and how many sessions that cashier
+    has had, e.g. 'C02-0007' (the 7th session of cashier 2). Receipts use T01-0042 (terminal),
+    so the two can't be mistaken for each other. Sessions from before the per-cashier count
+    fall back to the old program-wide number."""
+    if not session:
+        return ""
+    seq = session.get("cashier_seq") or session.get("id") or 0
+    uid = session.get("user_id")
+    return f"C{int(uid):02d}-{int(seq):04d}" if uid is not None else f"{int(seq):04d}"
+
+
+def get_session_label(session_id: int | None) -> str:
+    return session_label(get_session_by_id(session_id)) if session_id else ""
+
+
 def get_session_by_id(session_id: int) -> dict | None:
     with _conn() as con:
         row = con.execute(
@@ -569,8 +602,8 @@ def get_sessions_page(user_id: int, limit: int = 30, offset: int = 0,
                       number: str = "") -> list[dict]:
     """One cashier's sessions, newest first, a page at a time.
 
-    date_from/date_to are 'YYYY-MM-DD' (inclusive). `number` matches the
-    session id as typed ('12', '#0012'). Used by the Reports history popup so
+    date_from/date_to are 'YYYY-MM-DD' (inclusive). `number` matches the cashier's own session
+    number as typed ('7', '#0007', 'C02-0007'). Used by the Reports history popup so
     the dashboard never loads every session a cashier has ever had.
     """
     q = "SELECT * FROM sessions WHERE user_id = ?"
@@ -579,9 +612,11 @@ def get_sessions_page(user_id: int, limit: int = 30, offset: int = 0,
         q += " AND opened_at >= ?";               params.append(date_from)
     if date_to:
         q += " AND opened_at < date(?, '+1 day')"; params.append(date_to)
-    number = number.lstrip("#").strip()
+    number = number.strip().lstrip("#").strip()
+    if "-" in number:                             # a whole label: only the count after the dash matters here
+        number = number.rsplit("-", 1)[-1]
     if number.isdigit():
-        q += " AND CAST(id AS TEXT) LIKE ?";      params.append(f"%{int(number)}%")
+        q += " AND CAST(COALESCE(cashier_seq, id) AS TEXT) LIKE ?";  params.append(f"%{int(number)}%")
     q += " ORDER BY opened_at DESC, id DESC LIMIT ? OFFSET ?"
     params += [limit, offset]
     with _conn() as con:

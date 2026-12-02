@@ -259,7 +259,8 @@ class CashDrawerDialog(QDialog):
         summary = session_cash_summary(s)
         is_open = s["status"] == "open"
         counted = s.get("counted_cash")
-        self.title.setText(f"Cash drawer · Session #{s['id']:05d}")
+        from core.db_users import session_label
+        self.title.setText(f"Cash drawer · Session {session_label(s)}")
         self.subtitle.setText(("Active" if is_open else "Closed") + f" · opened {str(s['opened_at'])[:16]}"
                               + ("" if is_open else f" · closed {str(s['closed_at'])[:16]}"))
 

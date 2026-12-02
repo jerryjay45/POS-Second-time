@@ -501,7 +501,7 @@ def print_session(session: dict, report_type: str = "full",
             session_voided_receipts, get_session_receipts,
             get_receipt_by_id,
         )
-        from core.db_users import get_user_by_id, get_session_by_id
+        from core.db_users import get_user_by_id, get_session_by_id, session_label
         from core.cash_drawer import session_cash_summary
 
         biz, currency = _get_biz_and_currency()
@@ -538,7 +538,7 @@ def print_session(session: dict, report_type: str = "full",
         cashier_folder = _cashier_folder_by_user_id(session.get("user_id"))
         report_folder  = _safe_folder_name(report_type)
         _save_text([cashier_folder, "sessions", report_folder],
-                   f"session_{session['id']:04d}_{report_type}_{_stamp()}.txt", text)
+                   f"session_{session_label(session)}_{report_type}_{_stamp()}.txt", text)
         # The report's own copy count (the Print dialog's spinner) - NOT the "copies per
         # sale" setting, which is for sale receipts.
         return _dialog_print(text, parent, lines=lines, copies=copies)

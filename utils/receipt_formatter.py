@@ -567,7 +567,8 @@ def format_session_lines(session: dict, totals: dict, cashier_name: str,
     title = titles.get(report_type, "SESSION SUMMARY")
     lines.append((_center(title, w), "title"))
     lines.append((_div(w), "div"))
-    lines.append((_right("Session #:", f"{session['id']:04d}", w), "normal"))
+    from core.db_users import session_label
+    lines.append((_right("Session #:", session_label(session), w), "normal"))
     lines += _right_rows("Cashier:",   cashier_name, w)
     lines.append((_right("Opened:",    _ts(session["opened_at"]), w), "normal"))
     if session.get("closed_at"):

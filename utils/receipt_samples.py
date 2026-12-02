@@ -65,7 +65,7 @@ def sample_session_receipts() -> list[dict]:
 
 
 def sample_session() -> dict:
-    return {"id": 12, "user_id": None, "status": "closed",
+    return {"id": 12, "user_id": 1, "cashier_seq": 12, "status": "closed",
             "opened_at": "2026-10-16 08:00:00", "closed_at": "2026-10-16 16:45:00"}
 
 

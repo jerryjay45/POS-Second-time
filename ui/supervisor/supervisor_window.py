@@ -518,8 +518,9 @@ class SupervisorWindow(BaseWindow):
             from core.cash_drawer import count_enabled
             pending = (not is_open and session.get("float_amount") is not None
                        and session.get("counted_cash") is None and count_enabled())
+            from core.db_users import session_label
             self.rpt_session_header.setText(
-                f"Session #{session['id']:05d}  ·  <span style='color:{color}'>{state}</span>"
+                f"Session {session_label(session)}  ·  <span style='color:{color}'>{state}</span>"
                 f"  ·  opened {str(session['opened_at'])[:16]}"
                 + ("  ·  <span style='color:#8a5510'>Count pending</span>" if pending else ""))
         else:
