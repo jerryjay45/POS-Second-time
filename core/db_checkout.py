@@ -224,7 +224,21 @@ def get_receipt_by_id(receipt_id: int) -> dict | None:
                 "SELECT * FROM receipt_items WHERE receipt_id = ?", (receipt_id,)
             )
         ]
-        return receipt
+    receipt["cashier_name"] = cashier_name_for(receipt.get("user_id"))
+    return receipt
+
+
+def cashier_name_for(user_id) -> str:
+    """The cashier's full name for a receipt (users live in their own database, so this can't be a
+    join). The receipt formatters and the pickup ticket print it as 'Cashier:'; empty when unknown."""
+    if user_id is None:
+        return ""
+    try:
+        from core.db_users import get_user_by_id
+        user = get_user_by_id(user_id)
+        return (user or {}).get("full_name") or ""
+    except Exception:
+        return ""
 
 
 def get_receipt_by_number(receipt_number: str) -> dict | None:

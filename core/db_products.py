@@ -506,11 +506,37 @@ def cascade_alias_group_to_cases(con, alias_group_id: int) -> list[dict]:
     return affected
 
 
-def delete_alias_group(group_id: int):
-    """Delete an alias group. Member products fall back to standalone
-    (alias_group_id set NULL via FK) — their own cost/price/discount
-    columns become authoritative again and should be reviewed."""
+def _release_members(con, col: str, table: str, group_id: int):
+    """Before a group goes, copy its cost and price onto its members so what the till charges
+    doesn't change (a member's own columns can be stale while the group is the authority)."""
+    g = con.execute(f"SELECT cost, selling_price FROM {table} WHERE id = ?", (group_id,)).fetchone()
+    if g:
+        con.execute(
+            f"""UPDATE products SET cost = CASE WHEN ? > 0 THEN ? ELSE cost END,
+                       selling_price = CASE WHEN ? > 0 THEN ? ELSE selling_price END
+                WHERE {col} = ? AND is_case = 0""",
+            (g["cost"], g["cost"], g["selling_price"], g["selling_price"], group_id))
+
+
+def group_usage(kind: str, group_id: int) -> dict:
+    """What deleting an alias ('alias') or variant ('variant') group would touch, for a confirmation:
+    {'members': products in it, 'stock': a variant group's shared stock, 'cases': cases made of the
+    whole group}."""
+    col = "alias_group_id" if kind == "alias" else "variant_group_id"
     with _conn() as con:
+        members = con.execute(f"SELECT COUNT(*) FROM products WHERE {col} = ?", (group_id,)).fetchone()[0]
+        if kind == "alias":
+            return {"members": members, "stock": 0, "cases": 0}
+        g = con.execute("SELECT stock FROM variant_groups WHERE id = ?", (group_id,)).fetchone()
+        cases = con.execute("SELECT COUNT(*) FROM products WHERE case_variant_group_id = ?", (group_id,)).fetchone()[0]
+        return {"members": members, "stock": (g["stock"] if g else 0) or 0, "cases": cases}
+
+
+def delete_alias_group(group_id: int):
+    """Delete an alias group. Its members become ordinary products that keep the group's current
+    cost and price (their discounts are their own again)."""
+    with _conn() as con:
+        _release_members(con, "alias_group_id", "alias_groups", group_id)
         con.execute("DELETE FROM alias_groups WHERE id = ?", (group_id,))
         con.commit()
 
@@ -589,11 +615,13 @@ def cascade_variant_group_to_cases(con, variant_group_id: int) -> list[dict]:
 
 
 def delete_variant_group(group_id: int):
-    """Delete a variant group. Member products fall back to standalone.
+    """Delete a variant group. Members become ordinary products that keep the group's current
+    cost and price; cases made of the whole group stay as cases with no parent.
     NOTE: their stock resets to 0 (products.stock default) since stock lived
     only on the group — caller should warn the user and prompt a manual
     stock adjustment after deletion."""
     with _conn() as con:
+        _release_members(con, "variant_group_id", "variant_groups", group_id)
         con.execute("DELETE FROM variant_groups WHERE id = ?", (group_id,))
         con.commit()
 
@@ -1022,6 +1050,29 @@ def _effective_unit(con, product_id: int) -> tuple[float, float]:
     return (r["cost"], r["price"]) if r else (0.0, 0.0)
 
 
+def _seed_group_from_member(con, member) -> None:
+    """A product put in an alias or variant group whose cost or price is still unset (a group
+    that was just created, so it has no values of its own) gives the group its first values.
+    Without this the member defers to the group and sits at a $0.00 cost and price. A group that
+    already has a cost or price is never changed here: after that the group is the authority."""
+    for col, table in (("alias_group_id", "alias_groups"), ("variant_group_id", "variant_groups")):
+        gid = member[col]
+        if not gid:
+            continue
+        g = con.execute(f"SELECT cost, selling_price FROM {table} WHERE id = ?", (gid,)).fetchone()
+        if not g:
+            continue
+        sets, vals = [], []
+        if (g["cost"] or 0) <= 0 and (member["cost"] or 0) > 0:
+            sets.append("cost = ?"); vals.append(member["cost"])
+        if (g["selling_price"] or 0) <= 0 and (member["selling_price"] or 0) > 0:
+            sets.append("selling_price = ?"); vals.append(member["selling_price"])
+        if sets:
+            con.execute(f"UPDATE {table} SET {', '.join(sets)} WHERE id = ?", vals + [gid])
+            (cascade_alias_group_to_cases if col == "alias_group_id"
+             else cascade_variant_group_to_cases)(con, gid)
+
+
 def _group_row(con, fields: dict):
     """(kind, id, row) of the alias or variant group `fields` puts a product in."""
     vid, aid = fields.get("variant_group_id"), fields.get("alias_group_id")
@@ -1243,6 +1294,8 @@ def save_product(product_id: int | None, fields: dict, packaging: dict | None = 
         else:
             _update_row(con, product_id, fields)
         now = con.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+        if kind != "join_group" and not now["is_case"]:
+            _seed_group_from_member(con, now)
 
         # ── Add single: the case is `now`; cut a single from it ──
         if kind == "add_single":

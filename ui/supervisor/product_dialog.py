@@ -19,9 +19,9 @@ import sqlite3
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QComboBox, QCheckBox, QFrame, QWidget, QMessageBox,
-    QScrollArea, QSpinBox, QDoubleSpinBox,
+    QScrollArea, QSpinBox, QDoubleSpinBox, QAbstractSpinBox,
 )
-from PyQt6.QtCore import Qt, QSize, QTimer
+from PyQt6.QtCore import Qt, QSize, QTimer, QEvent
 from PyQt6.QtGui import QColor, QDoubleValidator, QPainter, QPen, QIcon, QPixmap
 
 from ui.shared.theme import (
@@ -65,10 +65,43 @@ class ProductDialog(QDialog):
         self.setSizeGripEnabled(True)
         self.setStyleSheet(f"background:{WHITE};")
         self._build_ui()
+        self._setup_keyboard()
         if editing_id:
             self._prefill(editing_id)
         else:
             self._reset_form()
+
+    # ── Keyboard: Enter (a scanner's last key) moves on to the next field ─────
+
+    def _setup_keyboard(self):
+        """No button is the dialog's default, so Enter never presses one (it used to open the Alias
+        Group picker), and Enter in a text box moves to the next box like Tab does."""
+        for b in self.findChildren(QPushButton):
+            b.setAutoDefault(False); b.setDefault(False)
+        for e in self.findChildren(QLineEdit):
+            e.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if (event.type() == QEvent.Type.KeyPress and isinstance(obj, QLineEdit)
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier)):
+            self._focus_next_field()
+            return True
+        return super().eventFilter(obj, event)
+
+    def _focus_next_field(self):
+        """Move focus to the next text box, number box or list, skipping buttons and read-only boxes."""
+        start = self.focusWidget()
+        for _ in range(40):
+            if not self.focusNextChild():
+                return
+            w = self.focusWidget()
+            if w is start:
+                return
+            if isinstance(w, QLineEdit) and not w.isReadOnly():
+                return
+            if isinstance(w, (QComboBox, QAbstractSpinBox)):
+                return
 
     # ================================================================
     # UI SHELL
