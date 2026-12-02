@@ -1005,8 +1005,14 @@ def get_products(search: str = "", group_id: int = None,
                  exclude_cases: bool = False,
                  relevance: bool = False,
                  names_only: bool = False,
-                 any_order: bool = False) -> list[dict]:
-    """relevance=True (only meaningful with `search`): products whose NAME
+                 any_order: bool = False,
+                 exclude_variant_members: bool = False,
+                 exclude_id: int | None = None) -> list[dict]:
+    """exclude_variant_members / exclude_id leave those products out IN THE QUERY, so a page of
+    `limit` results is always `limit` usable products (filtering afterwards could leave a short or
+    empty list while valid matches sat further down).
+
+    relevance=True (only meaningful with `search`): products whose NAME
     STARTS WITH the search text come first, then the rest; each group is
     alphabetical. Default False keeps plain alphabetical order, so only
     callers that opt in (the cashier search) see different ordering.
@@ -1018,6 +1024,11 @@ def get_products(search: str = "", group_id: int = None,
     params: list = []
     if exclude_cases:
         q += " AND p.is_case = 0"
+    if exclude_variant_members:
+        q += " AND p.variant_group_id IS NULL"
+    if exclude_id is not None:
+        q += " AND p.id != ?"
+        params.append(exclude_id)
     with _conn() as con:
         if search:
             for term in (search.split() if any_order else [search]):
