@@ -1,9 +1,10 @@
 """
 ui/supervisor/item_groups_tab.py - Inventory > Item Groups.
 
-Lists the alias and variant groups with their products, cost, price and shared stock, and deletes the
-ones you no longer want. The product dialog still creates groups while you add a product. Deleting a
-group never deletes its products: they stay, with the cost, price and discounts the group gave them.
+Lists the alias and variant groups with their products, cost, price and shared stock. New and Edit
+open one form for the group's name, cost, price and discounts and for ticking products in and out;
+Delete removes a group you no longer want. Deleting a group never deletes its products: they stay,
+with the cost, price and discounts the group gave them.
 """
 from __future__ import annotations
 
@@ -15,13 +16,14 @@ from PyQt6.QtWidgets import (
 
 from core.db_products import list_item_groups
 from ui.shared.group_delete import confirm_and_delete
+from ui.supervisor.group_form_dialog import GroupFormDialog
 from ui.shared.theme import (
-    AMBER, AMBER_BG, BORDER, BORDER_LIGHT, DARK_CARD, GREEN, LABEL_TEXT, MUTED, RED, WARM_WHITE, WHITE,
+    AMBER, AMBER_BG, AMBER_DARK, BORDER, BORDER_LIGHT, DARK_CARD, GREEN, LABEL_TEXT, MUTED, RED, WARM_WHITE, WHITE,
 )
 from utils.currency import format_currency
 
 KINDS = (("alias", "Alias groups"), ("variant", "Variant groups"))
-COLUMNS = ("Group", "Products", "Cost", "Price", "Stock", "")
+COLUMNS = ("Group", "Products", "Cost", "Price", "Stock", "", "")
 
 
 class ItemGroupsTab(QWidget):
@@ -40,8 +42,8 @@ class ItemGroupsTab(QWidget):
         lay.setSpacing(10)
 
         hint = QLabel("Alias groups share a cost, price and discount. Variant groups also share stock. "
-                      "Deleting a group never deletes its products: they stay, standalone, with the cost, "
-                      "price and discounts the group gave them.")
+                      "Taking a product out of a group, or deleting the group, never deletes the product: it stays, "
+                      "standalone, with the cost, price and discounts the group gave it.")
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color:{LABEL_TEXT};font-size:12px;border:none;")
         lay.addWidget(hint)
@@ -67,6 +69,14 @@ class ItemGroupsTab(QWidget):
             f"font-size:13px;color:{DARK_CARD};}}QLineEdit:focus{{border-color:{AMBER};}}")
         self.search.textChanged.connect(lambda _t: self.load())
         top.addWidget(self.search, stretch=1)
+        self.new_btn = QPushButton("＋ New group")
+        self.new_btn.setFixedHeight(34)
+        self.new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.new_btn.setStyleSheet(
+            f"QPushButton{{background:{AMBER};color:{DARK_CARD};border:none;border-radius:7px;padding:0 16px;"
+            f"font-size:13px;font-weight:700;}}QPushButton:hover{{background:{AMBER_DARK};}}")
+        self.new_btn.clicked.connect(self.new_group)
+        top.addWidget(self.new_btn)
         lay.addLayout(top)
 
         self.table = QTableWidget()
@@ -74,9 +84,10 @@ class ItemGroupsTab(QWidget):
         self.table.setHorizontalHeaderLabels(COLUMNS)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for c, w in ((1, 90), (2, 110), (3, 110), (4, 90), (5, 110)):
+        for c, w in ((1, 90), (2, 110), (3, 110), (4, 90), (5, 100), (6, 80)):
             hh.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
             self.table.setColumnWidth(c, w)
+        self.table.cellDoubleClicked.connect(lambda r, _c: self.edit_row(r))
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.verticalHeader().setVisible(False)
@@ -148,14 +159,47 @@ class ItemGroupsTab(QWidget):
                 f"font-size:12px;font-weight:700;padding:0 10px;}}QPushButton:hover{{background:{RED};color:{WHITE};}}")
             btn.clicked.connect(lambda _=False, gid=r["id"], nm=r["name"]: self.delete_group(gid, nm))
             self.table.setCellWidget(row, 5, btn)
+            edit = QPushButton("Edit")
+            edit.setCursor(Qt.CursorShape.PointingHandCursor)
+            edit.setFixedHeight(28)
+            edit.setStyleSheet(
+                f"QPushButton{{background:{WHITE};color:{DARK_CARD};border:1.5px solid {BORDER};border-radius:6px;"
+                f"font-size:12px;font-weight:700;padding:0 10px;}}QPushButton:hover{{border-color:{AMBER};}}")
+            edit.clicked.connect(lambda _=False, gid=r["id"]: self.edit_group(gid))
+            self.table.setCellWidget(row, 6, edit)
         label = dict(KINDS)[self._kind].lower()
         if rows:
             self.empty.setText("")
         elif self.search.text().strip():
             self.empty.setText(f"No {label} match “{self.search.text().strip()}”.")
         else:
-            self.empty.setText(f"No {label} yet. The product dialog creates them while you add a product.")
+            self.empty.setText(f"No {label} yet. Click “New group” to make one.")
         self.empty.setVisible(not rows)
+
+    def new_group(self):
+        self._open_form(None)
+
+    def edit_row(self, row: int):
+        it = self.table.item(row, 0)
+        if it is not None:
+            self.edit_group(it.data(Qt.ItemDataRole.UserRole))
+
+    def edit_group(self, group_id: int):
+        self._open_form(group_id)
+
+    def _open_form(self, group_id):
+        dlg = GroupFormDialog(self._kind, group_id, self.user, self)
+        if dlg.exec() == GroupFormDialog.DialogCode.Accepted:
+            r = dlg.result_info
+            bits = [f"Saved the {self._kind} group."]
+            if r["added"]:
+                bits.append(f"{r['added']} added.")
+            if r["removed"]:
+                bits.append(f"{r['removed']} taken out.")
+            if r["cases"]:
+                bits.append("Repriced: " + ", ".join(c["name"] for c in r["cases"]) + ".")
+            self.status.setText(" ".join(bits))
+            self.load()
 
     def delete_group(self, group_id: int, name: str):
         if confirm_and_delete(self, self._kind, group_id, name):

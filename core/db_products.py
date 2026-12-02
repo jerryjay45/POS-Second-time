@@ -506,11 +506,18 @@ def cascade_alias_group_to_cases(con, alias_group_id: int) -> list[dict]:
     return affected
 
 
-def _release_members(con, col: str, table: str, group_id: int):
-    """Before a group goes, copy what it gave its members onto them so what the till charges
-    doesn't change: its cost and price (a member's own columns can be stale while the group is the
-    authority) and its discounts. A discount slot is copied as a whole (level and the typed
-    quantity / percent), and only when the group actually has one in that slot."""
+def _release_members(con, col: str, table: str, group_id: int, product_ids: list[int] | None = None):
+    """Before a group goes (or a product leaves it), copy what it gave its members onto them so what
+    the till charges doesn't change: its cost and price (a member's own columns can be stale while
+    the group is the authority) and its discounts. A discount slot is copied as a whole (level and
+    the typed quantity / percent), and only when the group actually has one in that slot.
+    `product_ids` limits this to those members; None means every member."""
+    only, only_args = "", []
+    if product_ids is not None:
+        if not product_ids:
+            return
+        only = f" AND id IN ({', '.join('?' for _ in product_ids)})"
+        only_args = list(product_ids)
     g = con.execute(
         f"""SELECT cost, selling_price, discount_level1_id, discount_level2_id,
                    inline_discount1_qty, inline_discount1_pct,
@@ -521,8 +528,8 @@ def _release_members(con, col: str, table: str, group_id: int):
     con.execute(
         f"""UPDATE products SET cost = CASE WHEN ? > 0 THEN ? ELSE cost END,
                    selling_price = CASE WHEN ? > 0 THEN ? ELSE selling_price END
-            WHERE {col} = ? AND is_case = 0""",
-        (g["cost"], g["cost"], g["selling_price"], g["selling_price"], group_id))
+            WHERE {col} = ? AND is_case = 0{only}""",
+        (g["cost"], g["cost"], g["selling_price"], g["selling_price"], group_id, *only_args))
     for n in ("1", "2"):
         lvl, qty, pct = (g[f"discount_level{n}_id"], g[f"inline_discount{n}_qty"], g[f"inline_discount{n}_pct"])
         if lvl is None and qty is None and pct is None:
@@ -530,7 +537,7 @@ def _release_members(con, col: str, table: str, group_id: int):
         con.execute(
             f"""UPDATE products SET discount_level{n}_id = ?, inline_discount{n}_qty = ?,
                        inline_discount{n}_pct = ?
-                WHERE {col} = ? AND is_case = 0""", (lvl, qty, pct, group_id))
+                WHERE {col} = ? AND is_case = 0{only}""", (lvl, qty, pct, group_id, *only_args))
 
 
 def group_usage(kind: str, group_id: int) -> dict:
@@ -680,6 +687,220 @@ def delete_variant_group(group_id: int):
         _release_members(con, "variant_group_id", "variant_groups", group_id)
         con.execute("DELETE FROM variant_groups WHERE id = ?", (group_id,))
         con.commit()
+
+
+# ── Item Groups form: browse members, pick products, create / edit a group in one go ─────────
+
+_GROUP_KINDS = {"alias": ("alias_group_id", "alias_groups"), "variant": ("variant_group_id", "variant_groups")}
+_NOT_A_FOLLOWER = ("NOT EXISTS (SELECT 1 FROM products c WHERE c.is_case = 1 AND c.case_product_id = p.id "
+                   "AND c.case_master = 'case')")
+
+
+def _kind_cols(kind: str) -> tuple[str, str]:
+    if kind not in _GROUP_KINDS:
+        raise ValueError("The group must be an alias group or a variant group.")
+    return _GROUP_KINDS[kind]
+
+
+def get_group_members(kind: str, group_id: int) -> list[dict]:
+    """The products in an alias ('alias') or variant ('variant') group, by name:
+    id, barcode, name, stock (the product's own column; a variant member's real stock is the group's)."""
+    col, _ = _kind_cols(kind)
+    with _conn() as con:
+        return [dict(r) for r in con.execute(
+            f"SELECT id, barcode, name, stock FROM products WHERE {col} = ? ORDER BY name COLLATE NOCASE",
+            (group_id,))]
+
+
+def list_groupable_products(kind: str, group_id: int | None = None, search: str = "",
+                            limit: int = 300) -> list[dict]:
+    """Products that can be ticked into a group of `kind` (`group_id` None while the group is new),
+    members of this group first, then by name. Cases, and singles that follow a case, are left out:
+    a case is priced from its single or its variant group, and a single that follows a case already
+    has its master. `search` matches part of the name or barcode, ignoring case.
+    Each row: id, barcode, name, stock, in_group (already a member of THIS group), and where it sits
+    now if it is in some other group: other_kind ('alias'|'variant'), other_id, other_name."""
+    col, _ = _kind_cols(kind)
+    q = search.strip()
+    with _conn() as con:
+        rows = con.execute(
+            f"""SELECT p.id, p.barcode, p.name, p.stock,
+                       (p.{col} IS NOT NULL AND p.{col} = ?) AS in_group,
+                       p.alias_group_id, p.variant_group_id,
+                       ag.name AS alias_name, vg.name AS variant_name
+                FROM products p
+                LEFT JOIN alias_groups ag ON ag.id = p.alias_group_id
+                LEFT JOIN variant_groups vg ON vg.id = p.variant_group_id
+                WHERE p.is_case = 0 AND {_NOT_A_FOLLOWER}
+                  AND (? = '' OR instr(upper(p.name), upper(?)) > 0 OR instr(upper(p.barcode), upper(?)) > 0)
+                ORDER BY in_group DESC, p.name COLLATE NOCASE
+                LIMIT ?""", (group_id if group_id is not None else -1, q, q, q, limit)).fetchall()
+    out = []
+    for r in rows:
+        d = {"id": r["id"], "barcode": r["barcode"], "name": r["name"], "stock": r["stock"] or 0,
+             "in_group": bool(r["in_group"]), "other_kind": None, "other_id": None, "other_name": None}
+        if r["alias_group_id"] and not (kind == "alias" and r["alias_group_id"] == group_id):
+            d.update(other_kind="alias", other_id=r["alias_group_id"], other_name=r["alias_name"])
+        elif r["variant_group_id"] and not (kind == "variant" and r["variant_group_id"] == group_id):
+            d.update(other_kind="variant", other_id=r["variant_group_id"], other_name=r["variant_name"])
+        out.append(d)
+    return out
+
+
+def _check_slot(con, n: int, slot: dict | None) -> dict:
+    """A discount slot as the group columns hold it: a saved level, or a typed 'qty for pct %', or empty."""
+    slot = slot or {}
+    lvl, qty, pct = slot.get("level_id"), slot.get("qty"), slot.get("pct")
+    if lvl is not None and (qty is not None or pct is not None):
+        raise ValueError(f"Discount {n}: pick a saved level or type your own, not both.")
+    if lvl is not None:
+        if not con.execute("SELECT 1 FROM discount_levels WHERE id = ?", (lvl,)).fetchone():
+            raise ValueError(f"Discount {n}: that level no longer exists.")
+    elif qty is not None or pct is not None:
+        if qty is None or pct is None or int(qty) < 1 or not (0 < float(pct) < 100):
+            raise ValueError(f"Discount {n}: type a quantity of 1 or more and a percent between 0 and 100.")
+        qty, pct = int(qty), float(pct)
+    return {f"discount_level{n}_id": lvl, f"inline_discount{n}_qty": qty, f"inline_discount{n}_pct": pct}
+
+
+def item_group_change_notes(kind: str, group_id: int | None, add_ids=(), move_ids=(), remove_ids=()) -> dict:
+    """What saving the Item Groups form would do to the products, for the confirmation:
+    {'moved': [(product, name of the group it leaves)], 'stock_in': units of a product's own stock that
+     move into a variant group, 'removed': products leaving, 'removed_lose_stock': products leaving a
+     variant group (their own stock starts at 0; the group keeps its stock)}."""
+    col, _ = _kind_cols(kind)
+    out = {"moved": [], "stock_in": 0, "removed": 0, "removed_lose_stock": 0}
+    with _conn() as con:
+        for pid in add_ids:
+            r = con.execute(
+                """SELECT p.name, p.stock, p.alias_group_id, p.variant_group_id, ag.name AS an, vg.name AS vn
+                   FROM products p LEFT JOIN alias_groups ag ON ag.id = p.alias_group_id
+                   LEFT JOIN variant_groups vg ON vg.id = p.variant_group_id WHERE p.id = ?""", (pid,)).fetchone()
+            if not r or (group_id is not None and r[col] == group_id):
+                continue
+            if pid in move_ids and (r["alias_group_id"] or r["variant_group_id"]):
+                out["moved"].append((r["name"], r["an"] or r["vn"]))
+            if kind == "variant":
+                out["stock_in"] += r["stock"] or 0
+        for pid in remove_ids:
+            out["removed"] += 1
+            if kind == "variant":
+                out["removed_lose_stock"] += 1
+    return out
+
+
+def save_item_group(kind: str, group_id: int | None, name: str, cost: float, selling_price: float,
+                    discounts: dict | None = None, add_ids=(), move_ids=(), remove_ids=(),
+                    adjusted_by: int | None = None) -> dict:
+    """Create (group_id None) or edit an alias ('alias') or variant ('variant') group, and put products
+    in and take products out, all in ONE transaction: either everything is saved or nothing is.
+
+    discounts: {1: slot, 2: slot} where a slot is {'level_id'} or {'qty', 'pct'} or {} (empty). A slot
+        left out of the dict is not touched. A group with an empty slot lets each member keep its own.
+    add_ids: products to put in. A product already in a DIFFERENT group is only moved if it is also in
+        move_ids (it keeps that group's cost, price and discounts, like taking it out). A product's own
+        stock goes into a variant group's shared stock (logged).
+    remove_ids: members to take out. They become ordinary products that keep the group's cost, price
+        and discounts. Leaving a variant group, a product's own stock starts at 0.
+    Cases and singles that follow a case can't be added (ValueError).
+    Returns {'id', 'created', 'added', 'moved', 'removed', 'stock_moved_in', 'cases': [repriced cases]}."""
+    col, table = _kind_cols(kind)
+    add_ids, move_ids, remove_ids = list(dict.fromkeys(add_ids)), set(move_ids), list(dict.fromkeys(remove_ids))
+    clean = (name or "").strip().upper()
+    if not clean:
+        raise ValueError("Type a name for the group.")
+    cost, selling_price = float(cost or 0.0), float(selling_price or 0.0)
+    if cost < 0 or selling_price < 0:
+        raise ValueError("Cost and price can't be negative.")
+    if set(add_ids) & set(remove_ids):
+        raise ValueError("A product can't be added and taken out in the same save.")
+    out = {"id": group_id, "created": group_id is None, "added": 0, "moved": 0, "removed": 0,
+           "stock_moved_in": 0, "cases": []}
+    label = "alias" if kind == "alias" else "variant"
+
+    with _conn() as con:
+        dupe = con.execute(f"SELECT id FROM {table} WHERE name = ? AND id IS NOT ?", (clean, group_id)).fetchone()
+        if dupe:
+            raise ValueError(f'A{"n" if kind == "alias" else ""} {label} group named "{clean}" already exists.')
+        slots = {}
+        for n in (1, 2):
+            if discounts and n in discounts:
+                slots.update(_check_slot(con, n, discounts[n]))
+
+        if group_id is None:
+            cols = {"name": clean, "cost": cost, "selling_price": selling_price, **slots}
+            cur = con.execute(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                              list(cols.values()))
+            group_id = out["id"] = cur.lastrowid
+        else:
+            if not con.execute(f"SELECT 1 FROM {table} WHERE id = ?", (group_id,)).fetchone():
+                raise ValueError("That group no longer exists.")
+            cols = {"name": clean, "cost": cost, "selling_price": selling_price, **slots}
+            con.execute(f"UPDATE {table} SET {', '.join(f'{k} = ?' for k in cols)} WHERE id = ?",
+                        [*cols.values(), group_id])
+
+        # ── take products out first, so a product never sits in two groups half-way ──
+        if remove_ids:
+            inside = {r[0] for r in con.execute(f"SELECT id FROM products WHERE {col} = ?", (group_id,))}
+            for pid in remove_ids:
+                if pid not in inside:
+                    raise ValueError("A product you chose to take out is not in this group.")
+            _release_members(con, col, table, group_id, remove_ids)
+            marks = ", ".join("?" for _ in remove_ids)
+            con.execute(f"UPDATE products SET {col} = NULL, updated_at = datetime('now', 'localtime') "
+                        f"WHERE id IN ({marks})", remove_ids)
+            out["removed"] = len(remove_ids)
+
+        # ── put products in ──
+        for pid in add_ids:
+            p = con.execute("SELECT * FROM products WHERE id = ?", (pid,)).fetchone()
+            if not p:
+                raise ValueError("A product you chose no longer exists.")
+            if p["is_case"]:
+                raise ValueError(f"{p['name']} is a case, so it can't be in an alias or variant group.")
+            follows = con.execute(
+                "SELECT name FROM products WHERE is_case = 1 AND case_product_id = ? AND case_master = 'case'",
+                (pid,)).fetchone()
+            if follows:
+                raise ValueError(f"{p['name']} follows the case {follows['name']}, so it can't be put in "
+                                 "an alias or variant group.")
+            if p[col] == group_id:
+                continue
+            for ocol, otable in _GROUP_KINDS.values():
+                ogid = p[ocol]
+                if not ogid:
+                    continue
+                gname = con.execute(f"SELECT name FROM {otable} WHERE id = ?", (ogid,)).fetchone()[0]
+                if pid not in move_ids:
+                    raise ValueError(f"{p['name']} is already in the group {gname}. Tick \"move here\" "
+                                     "to take it out of that group and put it in this one.")
+                _release_members(con, ocol, otable, ogid, [pid])
+                con.execute(f"UPDATE products SET {ocol} = NULL WHERE id = ?", (pid,))
+                out["moved"] += 1
+            other = "variant_group_id" if kind == "alias" else "alias_group_id"
+            con.execute(f"UPDATE products SET {col} = ?, {other} = NULL, "
+                        "updated_at = datetime('now', 'localtime') WHERE id = ?", (group_id, pid))
+            if kind == "variant":
+                own = con.execute("SELECT stock FROM products WHERE id = ?", (pid,)).fetchone()["stock"] or 0
+                if own != 0:
+                    con.execute("UPDATE variant_groups SET stock = stock + ? WHERE id = ?", (own, group_id))
+                    con.execute("UPDATE products SET stock = 0 WHERE id = ?", (pid,))
+                    con.execute("INSERT INTO stock_adjustments (product_id, qty_change, reason, adjusted_by) "
+                                "VALUES (?, ?, ?, ?)", (pid, -own, "Joined a variant group", adjusted_by))
+                    con.execute("INSERT INTO stock_adjustments (variant_group_id, qty_change, reason, adjusted_by) "
+                                "VALUES (?, ?, ?, ?)", (group_id, own, f"{p['name']} joined the group", adjusted_by))
+                    out["stock_moved_in"] += own
+            out["added"] += 1
+
+        # a group that sells products needs a real cost and price, or they would sell at $0.00
+        members = con.execute(f"SELECT COUNT(*) FROM products WHERE {col} = ?", (group_id,)).fetchone()[0]
+        if members and (cost <= 0 or selling_price <= 0):
+            raise ValueError("Enter the group's cost and price: its products sell at the group's price.")
+
+        out["cases"] = (cascade_alias_group_to_cases if kind == "alias"
+                        else cascade_variant_group_to_cases)(con, group_id)
+        con.commit()
+    return out
 
 
 def adjust_variant_group_stock(group_id: int, delta: int,
