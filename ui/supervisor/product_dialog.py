@@ -884,8 +884,12 @@ class ProductDialog(QDialog):
             res = save_product(self._editing_product_id, kwargs, packaging)
             pid = res["id"]
             if old and not self._follower:
-                price_changed = round(old["selling_price"], 2) != round(selling_price, 2)
-                cost_changed  = round(old["cost"], 4) != round(cost, 4)
+                # Compare with what the form showed: a group member's price and cost are its GROUP's.
+                # Its own columns can be stale (they are not kept in step), so comparing with them
+                # missed an edit that happened to match the stale value (the group stayed at the
+                # other price and the edit was silently lost).
+                price_changed = round(old["effective_selling_price"], 2) != round(selling_price, 2)
+                cost_changed  = round(old["effective_cost"], 4) != round(cost, 4)
                 if (price_changed or cost_changed) and (alias_group_id or variant_group_id):
                     self._sync_group_members(cost, selling_price, alias_group_id, variant_group_id)
             extra = ""
