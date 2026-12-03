@@ -370,7 +370,8 @@ class ProductDialog(QDialog):
 
         m1_left.addWidget(self._flabel("Parent Single Product"))
         from ui.shared.searchable_product_combo import SearchableProductCombo
-        self.f_case_parent = SearchableProductCombo()
+        # a variant-group member may be a case's parent: the case then takes the group's cost and stock
+        self.f_case_parent = SearchableProductCombo(exclude_variant_members=False)
         self.f_case_parent.selectionChanged.connect(lambda pid, name: self._on_case_parent_changed())
         m1_left.addWidget(self.f_case_parent)
         self.f_case_cost_hint = QLabel("")
@@ -883,8 +884,12 @@ class ProductDialog(QDialog):
             res = save_product(self._editing_product_id, kwargs, packaging)
             pid = res["id"]
             if old and not self._follower:
-                price_changed = round(old["selling_price"], 2) != round(selling_price, 2)
-                cost_changed  = round(old["cost"], 4) != round(cost, 4)
+                # Compare with what the form showed: a group member's price and cost are its GROUP's.
+                # Its own columns can be stale (they are not kept in step), so comparing with them
+                # missed an edit that happened to match the stale value (the group stayed at the
+                # other price and the edit was silently lost).
+                price_changed = round(old["effective_selling_price"], 2) != round(selling_price, 2)
+                cost_changed  = round(old["effective_cost"], 4) != round(cost, 4)
                 if (price_changed or cost_changed) and (alias_group_id or variant_group_id):
                     self._sync_group_members(cost, selling_price, alias_group_id, variant_group_id)
             extra = ""
@@ -1233,6 +1238,11 @@ class ProductDialog(QDialog):
                     self.f_case_cost_hint.setText(
                         f"Cost = ${u_cost:.4f} × {qty} = ${c_cost:.4f}  ·  price {format_currency(c_price)}{tail}  "
                         f"(auto-set on save)")
+                    if parent.get("variant_group_id"):
+                        self.f_case_cost_hint.setText(
+                            self.f_case_cost_hint.text()
+                            + f"\n{parent['name']} is in the variant group {parent['variant_group_name']}: "
+                              "the case takes the group's cost and uses the group's stock.")
                 except ValueError as e:
                     self.f_case_cost_hint.setText(str(e))
                 parent_group = parent.get("group_id")
@@ -1257,10 +1267,12 @@ class ProductDialog(QDialog):
             self.case_restock_remove_btn.setEnabled(False)
             return
         parent = get_product_by_id(parent_id)
-        stock = parent["stock"] if parent else 0
+        stock = parent["effective_stock"] if parent else 0          # a variant member's stock is its group's
+        whose = f"Group stock ({parent['variant_group_name']})" if parent and parent.get("variant_group_id") \
+            else "Parent stock"
         cases_avail = max(0, stock) // qty
         remainder   = max(0, stock) % qty
-        txt = (f"Parent stock: {stock} unit{'s' if stock != 1 else ''}  →  "
+        txt = (f"{whose}: {stock} unit{'s' if stock != 1 else ''}  →  "
                f"~{cases_avail} case{'s' if cases_avail != 1 else ''} available")
         if stock < 0:
             txt += f"  (oversold by {-stock})"
@@ -1271,6 +1283,10 @@ class ProductDialog(QDialog):
         self.case_restock_remove_btn.setEnabled(True)
         self.case_restock_feedback.setText("")
 
+    def _parent_stock_name(self) -> str:
+        p = get_product_by_id(self.f_case_parent.selected_id()) if self.f_case_parent.selected_id() else None
+        return "the group's stock" if p and p.get("variant_group_id") else "parent stock"
+
     def _case_restock_add(self):
         parent_id = self.f_case_parent.selected_id()
         if not parent_id: return
@@ -1280,7 +1296,7 @@ class ProductDialog(QDialog):
         self._refresh_case_stock_lbl()
         self.case_restock_feedback.setStyleSheet(f"color:{GREEN};font-size:10px;font-weight:600;")
         self.case_restock_feedback.setText(
-            f"✓  Added {cases} case{'s' if cases != 1 else ''} ({units} units) to parent stock.")
+            f"✓  Added {cases} case{'s' if cases != 1 else ''} ({units} units) to {self._parent_stock_name()}.")
 
     def _case_restock_remove(self):
         parent_id = self.f_case_parent.selected_id()
@@ -1291,7 +1307,8 @@ class ProductDialog(QDialog):
         self._refresh_case_stock_lbl()
         self.case_restock_feedback.setStyleSheet(f"color:{AMBER_TEXT_ON_LIGHT};font-size:10px;font-weight:600;")
         self.case_restock_feedback.setText(
-            f"✓  Removed {cases} case{'s' if cases != 1 else ''} ({units} units) from parent stock.")
+            f"✓  Removed {cases} case{'s' if cases != 1 else ''} ({units} units) from "
+            f"{self._parent_stock_name()}.")
 
     # ── Mode 2 helpers (case linked to a variant group) ─────────────────────
 

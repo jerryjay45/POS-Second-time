@@ -18,13 +18,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton      # noqa: E402
 from PyQt6.QtCore import Qt                                              # noqa: E402
+from PyQt6.QtTest import QTest                                           # noqa: E402
 _app = QApplication.instance() or QApplication([])
 
 from core import init_all_databases                                      # noqa: E402
 init_all_databases()
 from core import db_products as P                                        # noqa: E402
 from ui.shared.group_delete import delete_message                        # noqa: E402
-from ui.supervisor.item_groups_tab import ItemGroupsTab                  # noqa: E402
+from ui.supervisor.item_groups_tab import ItemGroupsTab, SEARCH_DELAY_MS  # noqa: E402
 from ui.shared.tab_registry import areas_for                             # noqa: E402
 
 USER = {"id": 1, "role": "supervisor", "full_name": "T"}
@@ -170,7 +171,12 @@ class ListingGroups(unittest.TestCase):
 class ItemGroupsTabTests(unittest.TestCase):
     def _delete_button(self, tab, gid):
         """The Delete button of the group with this id in the kind the tab shows. Alias and variant
-        ids come from separate tables and overlap, so the kind matters."""
+        ids come from separate tables and overlap, so the kind matters. The list is paged, so find the
+        group the way a person would: by searching for its name."""
+        g = (P.get_alias_group_by_id if tab._kind == "alias" else P.get_variant_group_by_id)(gid)
+        if g:
+            tab.search.setText(g["name"])
+            tab.run_search()
         for r in range(tab.table.rowCount()):
             if tab.table.item(r, 0).data(Qt.ItemDataRole.UserRole) == gid:
                 return tab.table.cellWidget(r, 5)
@@ -230,19 +236,146 @@ class ItemGroupsTabTests(unittest.TestCase):
         P.add_alias_group(f"JUICE {tag}", 1.0, 2.0)
         tab = ItemGroupsTab(USER)
         tab.search.setText(f"juice {tag}")
+        tab.run_search()
         self.assertEqual(tab.table.rowCount(), 1)
         tab.search.setText("zzzz-nothing")
+        tab.run_search()
         self.assertEqual(tab.table.rowCount(), 0)
         self.assertIn("No alias groups match", tab.empty.text())
 
     def test_every_alias_group_shows_a_dash_for_stock(self):
         a = P.add_alias_group(_name("TD"), 1.5, 2.5)
         tab = ItemGroupsTab(USER)
+        tab.search.setText(P.get_alias_group_by_id(a)["name"])
+        tab.run_search()
         for r in range(tab.table.rowCount()):
             if tab.table.item(r, 0).data(Qt.ItemDataRole.UserRole) == a:
                 self.assertEqual(tab.table.item(r, 4).text(), "—")
                 return
         self.fail("group not listed")
+
+
+class ItemGroupsPaging(unittest.TestCase):
+    """The list is paged in the database (50 a page), searches from page 1, and the X button clears
+    the search and reloads, like the Products tab."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tag = _bc()
+        for i in range(120):
+            P.add_alias_group(f"PAGED {cls.tag} {i:03d}", 1.0, 2.0)
+
+    def _tab(self, search=None):
+        tab = ItemGroupsTab(USER)
+        tab.search.setText(self.tag if search is None else search)
+        tab.run_search()
+        return tab
+
+    def _names(self, tab):
+        return [tab.table.item(r, 0).text() for r in range(tab.table.rowCount())]
+
+    def test_the_database_returns_one_page_at_a_time_in_name_order(self):
+        self.assertEqual(P.count_item_groups("alias", self.tag), 120)
+        p1 = P.list_item_groups("alias", self.tag, limit=50, offset=0)
+        p2 = P.list_item_groups("alias", self.tag, limit=50, offset=50)
+        p3 = P.list_item_groups("alias", self.tag, limit=50, offset=100)
+        self.assertEqual((len(p1), len(p2), len(p3)), (50, 50, 20))
+        names = [g["name"] for g in p1 + p2 + p3]
+        self.assertEqual(names, sorted(names))
+        self.assertEqual(len(set(names)), 120, "no group appears on two pages")
+        self.assertEqual(len(P.list_item_groups("alias", self.tag)), 120, "no limit still means all of them")
+        self.assertEqual(P.count_item_groups("alias", "no such group anywhere"), 0)
+
+    def test_the_tab_shows_50_rows_and_pages_through_the_rest(self):
+        tab = self._tab()
+        self.assertEqual(tab.table.rowCount(), 50)
+        self.assertEqual(tab.page_label.text(), "Page 1 of 3  (120 groups match)")
+        self.assertFalse(tab.prev_btn.isEnabled())
+        self.assertTrue(tab.next_btn.isEnabled())
+        first = self._names(tab)
+        tab.next_btn.click()
+        self.assertEqual((tab.table.rowCount(), tab.page_label.text()), (50, "Page 2 of 3  (120 groups match)"))
+        self.assertTrue(tab.prev_btn.isEnabled() and tab.next_btn.isEnabled())
+        self.assertFalse(set(first) & set(self._names(tab)))
+        tab.next_btn.click()
+        self.assertEqual(tab.table.rowCount(), 20)
+        self.assertFalse(tab.next_btn.isEnabled())
+        tab.prev_btn.click()
+        self.assertEqual(tab.page_label.text(), "Page 2 of 3  (120 groups match)")
+
+    def test_a_new_search_goes_back_to_page_one(self):
+        tab = self._tab()
+        tab.next_btn.click(); tab.next_btn.click()
+        tab.search.setText(f"{self.tag} 00")
+        tab.run_search()
+        self.assertEqual(tab.page_label.text()[:9], "Page 1 of")
+        self.assertEqual(tab.table.rowCount(), 10)
+
+    def test_switching_between_alias_and_variant_goes_back_to_page_one(self):
+        tab = self._tab()
+        tab.next_btn.click()
+        tab.set_kind("variant")
+        tab.set_kind("alias")
+        self.assertTrue(tab.page_label.text().startswith("Page 1 of"))
+
+    def test_typing_searches_after_a_pause_and_enter_searches_at_once(self):
+        tab = self._tab(search="")
+        tab.search.setText(f"{self.tag} 119")
+        self.assertGreater(tab.table.rowCount(), 1, "not yet: the list waits for a pause in typing")
+        QTest.qWait(SEARCH_DELAY_MS + 200)
+        self.assertEqual(tab.table.rowCount(), 1)
+        self.assertEqual(tab.page_label.text(), "Page 1 of 1  (1 group matches)")
+        tab.search.setText(f"{self.tag} 118")
+        QTest.keyClick(tab.search, Qt.Key.Key_Return)
+        self.assertEqual(self._names(tab), [f"PAGED {self.tag} 118"])
+
+    def test_the_x_button_clears_the_search_and_reloads_from_page_one(self):
+        tab = self._tab()
+        tab.next_btn.click()
+        late = P.add_alias_group(f"AAA ADDED AFTER {self.tag}", 1.0, 2.0)       # made elsewhere meanwhile
+        tab.clear_btn.click()
+        self.assertEqual(tab.search.text(), "")
+        self.assertTrue(tab.page_label.text().startswith("Page 1 of"))
+        self.assertEqual(tab.status.text(), "")
+        self.assertIn(P.get_alias_group_by_id(late)["name"], self._names(tab), "the clear also reloaded the list")
+
+    def test_clear_cancels_a_pending_search(self):
+        tab = self._tab(search="")
+        tab.search.setText("zzz-typed-then-cleared")
+        tab.clear_btn.click()
+        QTest.qWait(SEARCH_DELAY_MS + 200)
+        self.assertEqual(tab.search.text(), "")
+        self.assertGreater(tab.table.rowCount(), 0)
+
+    def test_refresh_keeps_the_page_and_picks_up_changes_made_elsewhere(self):
+        tab = self._tab()
+        tab.next_btn.click()
+        extra = P.add_alias_group(f"PAGED {self.tag} 999", 1.0, 2.0)
+        tab.refresh()
+        self.assertTrue(tab.page_label.text().startswith("Page 2 of 3  (121 groups match)"))
+        P.delete_alias_group(extra)
+
+    def test_deleting_the_last_row_of_the_last_page_steps_back_a_page(self):
+        tag = _bc()
+        for i in range(51):
+            P.add_alias_group(f"LASTROW {tag} {i:02d}", 1.0, 2.0)
+        tab = self._tab(search=tag)
+        tab.next_btn.click()
+        self.assertEqual(tab.table.rowCount(), 1)
+        seen, orig = _answer(QMessageBox.StandardButton.Yes)
+        try:
+            tab.table.cellWidget(0, 5).click()
+        finally:
+            _restore(orig)
+        self.assertEqual((tab.table.rowCount(), tab.page_label.text()), (50, "Page 1 of 1  (50 groups match)"))
+        self.assertFalse(tab.next_btn.isEnabled() or tab.prev_btn.isEnabled())
+
+    def test_the_counts_read_properly(self):
+        from ui.supervisor.item_groups_tab import _count_text
+        self.assertEqual(_count_text(0, False), "0 groups")
+        self.assertEqual(_count_text(1, False), "1 group")
+        self.assertEqual(_count_text(1, True), "1 group matches")
+        self.assertEqual(_count_text(12, True), "12 groups match")
 
 
 if __name__ == "__main__":

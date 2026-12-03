@@ -201,18 +201,15 @@ class SearchableProductCombo(QWidget):
         text = self._search.text().strip()
         if not text:
             return
-        results = get_products(search=text, limit=self._LIMIT)
-        # Case-linking (the original use of this widget) can't point at
-        # another case or at a variant-group member (no stock of its own).
-        # Other consumers — e.g. Quick Keys, which assigns a real sellable
-        # product to an F-key — don't want this exclusion, so it's
-        # configurable rather than hardcoded.
-        results = [
-            p for p in results
-            if (not self._exclude_cases or not p["is_case"])
-            and (not self._exclude_variant_members or not p["variant_group_id"])
-            and p["id"] != self._exclude_id
-        ]
+        # What to leave out is decided in the query, not afterwards, so the first _LIMIT results are
+        # all usable (a long run of excluded products used to hide every valid one behind it).
+        # Case-linking can't point at another case or at the case itself. Whether it may point at a
+        # variant-group member is up to the caller (its cost and stock come from the group). Other
+        # consumers, e.g. Quick Keys, want none of these exclusions, so they are all configurable.
+        results = get_products(search=text, limit=self._LIMIT,
+                               exclude_cases=self._exclude_cases,
+                               exclude_variant_members=self._exclude_variant_members,
+                               exclude_id=self._exclude_id)
         self._list.clear()
         self._populate_none_item()
         if not results:
@@ -230,7 +227,8 @@ class SearchableProductCombo(QWidget):
                 # price for consumers like Quick Keys that show what the
                 # customer pays, not the store's cost).
                 price = p[self._price_field]
-                item = QListWidgetItem(f"{p['name']}  ({format_currency(price)})")
+                tag = f"  · in group {p['variant_group_name']}" if p.get("variant_group_id") and p.get("variant_group_name") else ""
+                item = QListWidgetItem(f"{p['name']}  ({format_currency(price)}){tag}")
                 item.setData(Qt.ItemDataRole.UserRole, p["id"])
                 item.setData(Qt.ItemDataRole.UserRole + 1, p["name"])
                 item.setData(Qt.ItemDataRole.UserRole + 2, price)
