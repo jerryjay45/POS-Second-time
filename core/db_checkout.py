@@ -38,6 +38,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from config import DB_CHECKOUT
+from utils.quantity import clean_qty, fmt_qty
 
 _local = threading.local()
 
@@ -302,7 +303,7 @@ def get_session_receipts(session_id: int) -> list[dict]:
 
 # ── Refund reconciliation core ──────────────────────────────────────────────
 
-def get_remaining_refundable_qty(receipt_item_id: int) -> int:
+def get_remaining_refundable_qty(receipt_item_id: int) -> int | float:
     """Public helper for the UI: how many units of this receipt line are
     still eligible to be refunded (original quantity minus everything
     already refunded/voided/exchanged against it, across all past actions)."""
@@ -312,16 +313,16 @@ def get_remaining_refundable_qty(receipt_item_id: int) -> int:
         ).fetchone()
         if not ri:
             return 0
-        return max(0, ri["quantity"] - get_refunded_quantity(con, receipt_item_id))
+        return clean_qty(max(0, ri["quantity"] - get_refunded_quantity(con, receipt_item_id)))
 
-def get_refunded_quantity(con, receipt_item_id: int) -> int:
+def get_refunded_quantity(con, receipt_item_id: int) -> int | float:
     """Total quantity already refunded against a specific receipt_items row,
     across all past void/refund/exchange actions."""
     row = con.execute(
         "SELECT COALESCE(SUM(quantity), 0) AS q FROM refund_items WHERE receipt_item_id = ?",
         (receipt_item_id,)
     ).fetchone()
-    return row["q"]
+    return clean_qty(row["q"])
 
 
 def _validate_and_price_items(con, requested: list[dict]) -> list[dict]:
@@ -341,16 +342,16 @@ def _validate_and_price_items(con, requested: list[dict]) -> list[dict]:
         if not ri:
             raise ValueError(f"Receipt item {req['receipt_item_id']} not found.")
 
-        qty = req["quantity"]
+        qty = clean_qty(req["quantity"])          # a sold quantity may be a decimal (0.5, 3.5)
         if qty <= 0:
             raise ValueError(f"Refund quantity for {ri['product_name']} must be positive.")
 
         already = get_refunded_quantity(con, ri["id"])
-        remaining = ri["quantity"] - already
+        remaining = clean_qty(ri["quantity"] - already)
         if qty > remaining:
             raise ValueError(
-                f"Cannot refund {qty} of \"{ri['product_name']}\" — only "
-                f"{remaining} of {ri['quantity']} remain unrefunded."
+                f"Cannot refund {fmt_qty(qty)} of \"{ri['product_name']}\" — only "
+                f"{fmt_qty(remaining)} of {fmt_qty(ri['quantity'])} remain unrefunded."
             )
 
         line_amount = round((ri["line_total"] / ri["quantity"]) * qty, 2)
@@ -464,7 +465,7 @@ def refund_receipt(receipt_id: int, user_id: int, reason: str,
                WHERE ri.receipt_id = ?""",
             (receipt_id,)
         ).fetchone()["refunded_qty"]
-        if refunded_total >= remaining_total:
+        if clean_qty(refunded_total) >= clean_qty(remaining_total):
             con.execute("UPDATE receipts SET status='refunded' WHERE id=?", (receipt_id,))
 
         con.commit()

@@ -4,6 +4,8 @@ Supervisor dashboard — Products, Reports, Transactions, Void/Refund, Quick Key
 Adapted from prototype layout and functions with amber/dark theme.
 """
 
+from ui.shared.qty_spinbox import QtySpinBox
+from utils.quantity import clean_qty, fmt_qty
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFrame, QTabWidget, QTableWidget, QTableWidgetItem,
@@ -1131,12 +1133,11 @@ class SupervisorWindow(BaseWindow):
             remaining = get_remaining_refundable_qty(it["id"])
             self.vr_items_table.setRowHeight(r, 38)
             self.vr_items_table.setItem(r, 0, QTableWidgetItem(it["product_name"]))
-            sold = QTableWidgetItem(str(it["quantity"])); sold.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            sold = QTableWidgetItem(fmt_qty(it["quantity"])); sold.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.vr_items_table.setItem(r, 1, sold)
 
-            qty_spin = QSpinBox()
-            qty_spin.setMinimum(0); qty_spin.setMaximum(remaining)
-            qty_spin.setValue(remaining)  # default: refund everything left on this line
+            # a sold quantity can be a decimal (3.5 kg), so a refund quantity can be too
+            qty_spin = QtySpinBox(minimum=0, maximum=remaining, value=remaining)   # default: everything left
             qty_spin.setEnabled(is_partial and remaining > 0)
             # Explicit fixed height, comfortably inside the 38px row height
             # set above. Left unset, a QSpinBox's natural sizeHint (which
@@ -1178,7 +1179,7 @@ class SupervisorWindow(BaseWindow):
         total = 0.0
         for r, it in enumerate(self._vr_items_data):
             spin = self.vr_items_table.cellWidget(r, 2)
-            qty = spin.value() if spin else 0
+            qty = clean_qty(spin.value()) if spin else 0
             # Same proportional formula the backend uses (db_checkout._validate_and_price_items)
             line_amount = round((it["line_total"] / it["quantity"]) * qty, 2) if qty else 0.0
             total += line_amount
@@ -1236,7 +1237,7 @@ class SupervisorWindow(BaseWindow):
         amount = 0.0
         for r, it in enumerate(self._vr_items_data):
             spin = self.vr_items_table.cellWidget(r, 2)
-            qty = spin.value() if spin else 0
+            qty = clean_qty(spin.value()) if spin else 0
             if qty > 0:
                 items.append({"receipt_item_id": it["id"], "quantity": qty})
                 amount += round((it["line_total"] / it["quantity"]) * qty, 2)
@@ -1453,10 +1454,10 @@ class SupervisorWindow(BaseWindow):
             f"QLineEdit:focus{{border-color:{AMBER};background:#fffef9;}}"
             f"QLineEdit::placeholder{{color:{MUTED};}}"
             f"QLineEdit:disabled{{background:{BORDER_LIGHT};color:{MUTED};}}"
-            f"QSpinBox{{background:{WHITE};color:{DARK_CARD};border:1px solid {b};"
+            f"QSpinBox, QDoubleSpinBox{{background:{WHITE};color:{DARK_CARD};border:1px solid {b};"
             f"border-radius:7px;padding:0 8px;font-size:12px;outline:none;}}"
-            f"QSpinBox:hover{{border-color:{AMBER_LIGHTEST};}}"
-            f"QSpinBox:focus{{border-color:{AMBER};}}"
+            f"QSpinBox:hover, QDoubleSpinBox:hover{{border-color:{AMBER_LIGHTEST};}}"
+            f"QSpinBox:focus, QDoubleSpinBox:focus{{border-color:{AMBER};}}"
         )
 
     def _combo_style(self):

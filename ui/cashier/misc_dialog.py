@@ -7,6 +7,8 @@ Fields: description, qty, price, GCT applicable toggle.
 Returns a cart-compatible item dict on accept.
 """
 
+from ui.shared.qty_spinbox import QtySpinBox
+from utils.quantity import clean_qty
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QFrame, QSpinBox, QCheckBox, QWidget,
@@ -87,15 +89,14 @@ class MiscDialog(QDialog):
 
         qty_col = QVBoxLayout(); qty_col.setSpacing(6)
         qty_col.addWidget(self._lbl("Qty"))
-        self.qty_spin = QSpinBox()
-        self.qty_spin.setMinimum(1); self.qty_spin.setMaximum(9999)
-        self.qty_spin.setValue(1); self.qty_spin.setFixedHeight(40)
+        self.qty_spin = QtySpinBox()                    # whole numbers or decimals (0.5, 3.5)
+        self.qty_spin.setFixedHeight(40)
         self.qty_spin.setStyleSheet(f"""
-            QSpinBox{{background:{WHITE};color:{DARK_CARD};
+            QDoubleSpinBox{{background:{WHITE};color:{DARK_CARD};
             border:1px solid {BORDER};border-radius:8px;
             padding:0 10px;font-size:14px;font-weight:600;}}
-            QSpinBox:focus{{border-color:{AMBER};}}
-            QSpinBox::up-button,QSpinBox::down-button{{width:18px;background:{WARM_WHITE};border:none;}}
+            QDoubleSpinBox:focus{{border-color:{AMBER};}}
+            QDoubleSpinBox::up-button,QDoubleSpinBox::down-button{{width:18px;background:{WARM_WHITE};border:none;}}
         """)
         self.qty_spin.valueChanged.connect(self._update_preview)
         qty_col.addWidget(self.qty_spin)
@@ -210,7 +211,7 @@ class MiscDialog(QDialog):
 
     def _update_preview(self):
         desc  = self.desc_input.text().strip() or "—"
-        qty   = self.qty_spin.value()
+        qty   = clean_qty(self.qty_spin.value())
         try:    price = float(self.price_input.text() or 0)
         except: price = 0.0
         gct_amt = round(price * self._gct_rate, 2) if self.gct_check.isChecked() else 0.0
@@ -222,7 +223,7 @@ class MiscDialog(QDialog):
 
     def _confirm(self):
         desc  = self.desc_input.text().strip()
-        qty   = self.qty_spin.value()
+        qty   = clean_qty(self.qty_spin.value())
         try:    price = float(self.price_input.text())
         except: return
         gct_applicable = self.gct_check.isChecked()

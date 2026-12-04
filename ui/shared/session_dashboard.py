@@ -24,6 +24,7 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QFont
 
 from utils.currency import format_currency
+from utils.quantity import fmt_qty
 from ui.shared.theme import (
     AMBER, AMBER_LIGHTEST, AMBER_BG, DARK, DARK_CARD, WARM_WHITE, WHITE,
     BORDER, BORDER_LIGHT, MUTED, LABEL_TEXT, RED, GREEN, BLUE,
@@ -246,7 +247,7 @@ class SessionDashboard(QScrollArea):
             self.top_lay.addWidget(_row("No sales in this session", "", color=MUTED))
         for i, it in enumerate(d["top"]):
             self.top_lay.addWidget(_row(
-                f"{it['name']}", f"{int(it['qty'])} × · {format_currency(it['amount'])}", shaded=i % 2 == 1))
+                f"{it['name']}", f"{fmt_qty(it['qty'])} × · {format_currency(it['amount'])}", shaded=i % 2 == 1))
 
         # Voids & refunds
         vr = d["vr"]

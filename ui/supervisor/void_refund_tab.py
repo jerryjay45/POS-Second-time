@@ -7,6 +7,7 @@ Layout:
   Right panel — receipt detail (items table + totals) + action panel
 """
 
+from utils.quantity import fmt_qty
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
     QLabel, QLineEdit, QPushButton, QComboBox, QDateEdit,
@@ -477,7 +478,7 @@ class VoidRefundTab(QWidget):
             R = Qt.AlignmentFlag.AlignRight
             C = Qt.AlignmentFlag.AlignHCenter
             self.items_tbl.setItem(row_idx, 1, _cell(item["product_name"], strike=True))
-            self.items_tbl.setItem(row_idx, 2, _cell(item["quantity"], C))
+            self.items_tbl.setItem(row_idx, 2, _cell(fmt_qty(item["quantity"]), C))
             self.items_tbl.setItem(row_idx, 3, _cell(f"${item['unit_price']:.2f}", R))
             self.items_tbl.setItem(row_idx, 4, _cell(f"${item['line_total']:.2f}", R))
             row_idx += 1

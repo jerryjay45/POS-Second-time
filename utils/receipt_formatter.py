@@ -24,6 +24,7 @@ text, kind in format_*_lines()); the plain-text behaviour is unchanged.
 
 from __future__ import annotations
 import re
+from utils.quantity import clean_qty, fmt_qty
 from datetime import datetime
 
 Line = tuple[str, str]   # (text, kind)
@@ -155,7 +156,7 @@ def _item_rows(name: str, qty, total_str: str, width: int) -> list[str]:
 
     Squeezing the name onto the same line as the numbers is what cut names short on narrow
     paper ("JUICE BOX" for "JUICE BOX 200ML"), so the name always gets the full width."""
-    qty_str = str(qty)
+    qty_str = fmt_qty(qty)
     indent  = " " * _ROW_INDENT
     avail   = max(8, width - _ROW_INDENT)
     out: list[str] = [indent + part for part in _wrap_hard(name, avail)]
@@ -167,7 +168,7 @@ def _item_rows(name: str, qty, total_str: str, width: int) -> list[str]:
 
 def _item_cells(item: dict, currency: str) -> tuple[str, str, str, str]:
     """The four printed values of a sale item: qty, unit price, GCT, line total."""
-    return (str(item["quantity"]), _cur(item["unit_price"], currency),
+    return (fmt_qty(item["quantity"]), _cur(item["unit_price"], currency),
             _cur(item.get("gct_amount", 0), currency), _cur(item["line_total"], currency))
 
 
@@ -381,7 +382,7 @@ def format_void_lines(receipt: dict, biz: dict,
         for l in _wrap(item["product_name"], w):
             lines.append((l, "normal"))
         total = _cur(item["line_total"], currency)
-        lines.append((_right(f"  x{item['quantity']}", total, w), "normal"))
+        lines.append((_right(f"  x{fmt_qty(item['quantity'])}", total, w), "normal"))
 
     lines.append((_div(w), "div"))
     lines.append((_right("Original Total:", _cur(receipt["total"], currency), w), "normal"))
@@ -476,7 +477,7 @@ def _compute_product_totals(all_receipts: list) -> dict[str, dict]:
         for item in receipt.get("items", []):
             name = item["product_name"]
             agg = product_totals.setdefault(name, {"qty": 0, "total": 0.0})
-            agg["qty"] += item["quantity"]
+            agg["qty"] = clean_qty(agg["qty"] + item["quantity"])
             agg["total"] += item["line_total"]
     return product_totals
 

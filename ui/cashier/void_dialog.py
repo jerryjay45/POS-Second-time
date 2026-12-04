@@ -12,6 +12,7 @@ On accept: returns list of removed items + authorising user info.
 No transaction record is created.
 """
 
+from utils.quantity import fmt_qty
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QFrame, QTableWidget, QTableWidgetItem,
@@ -285,7 +286,7 @@ class VoidDialog(QDialog):
                 return c
 
             self.item_table.setItem(row, 1, cell(item["name"]))
-            self.item_table.setItem(row, 2, cell(str(item["qty"]), MUTED, C))
+            self.item_table.setItem(row, 2, cell(fmt_qty(item["qty"]), MUTED, C))
             self.item_table.setItem(row, 3, cell(format_currency(item['price']), AMBER_TEXT_ON_WHITE, R))
             self.item_table.setItem(row, 4, cell(format_currency(line_total), RED, R))
 
