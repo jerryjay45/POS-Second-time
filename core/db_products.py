@@ -38,6 +38,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from config import DB_PRODUCTS
+from utils.quantity import clean_qty
 
 _local = threading.local()
 
@@ -913,7 +914,7 @@ def save_item_group(kind: str, group_id: int | None, name: str, cost: float, sel
             if kind == "variant":
                 own = con.execute("SELECT stock FROM products WHERE id = ?", (pid,)).fetchone()["stock"] or 0
                 if own != 0:
-                    con.execute("UPDATE variant_groups SET stock = stock + ? WHERE id = ?", (own, group_id))
+                    con.execute("UPDATE variant_groups SET stock = ROUND(stock + ?, 3) WHERE id = ?", (own, group_id))
                     con.execute("UPDATE products SET stock = 0 WHERE id = ?", (pid,))
                     con.execute("INSERT INTO stock_adjustments (product_id, qty_change, reason, adjusted_by) "
                                 "VALUES (?, ?, ?, ?)", (pid, -own, "Joined a variant group", adjusted_by))
@@ -943,7 +944,7 @@ def adjust_variant_group_stock(group_id: int, delta: int,
     Logged in stock_adjustments via variant_group_id."""
     with _conn() as con:
         con.execute(
-            "UPDATE variant_groups SET stock = stock + ? WHERE id = ?",
+            "UPDATE variant_groups SET stock = ROUND(stock + ?, 3) WHERE id = ?",
             (delta, group_id)
         )
         con.execute(
@@ -1449,7 +1450,7 @@ def _apply_join_group(con, now, join: dict, out: dict) -> list[dict]:
         (None if mode == "markup" else mode, pct, mode, cp.money(typed), case["id"]))
     own = con.execute("SELECT stock FROM products WHERE id = ?", (now["id"],)).fetchone()["stock"] or 0
     if join["gkind"] == "variant" and own != 0:
-        con.execute("UPDATE variant_groups SET stock = stock + ? WHERE id = ?", (own, join["gid"]))
+        con.execute("UPDATE variant_groups SET stock = ROUND(stock + ?, 3) WHERE id = ?", (own, join["gid"]))
         con.execute("UPDATE products SET stock = 0 WHERE id = ?", (now["id"],))
         con.execute("INSERT INTO stock_adjustments (product_id, qty_change, reason) VALUES (?, ?, ?)",
                     (now["id"], -own, "Joined a variant group"))
@@ -1800,16 +1801,17 @@ def _move_single_stock(con, single_id: int, delta: int, reason: str):
     (and is logged against the group); otherwise it is the single's own stock."""
     g = con.execute("SELECT variant_group_id FROM products WHERE id = ?", (single_id,)).fetchone()
     if g and g["variant_group_id"]:
-        con.execute("UPDATE variant_groups SET stock = stock + ? WHERE id = ?", (delta, g["variant_group_id"]))
+        con.execute("UPDATE variant_groups SET stock = ROUND(stock + ?, 3) WHERE id = ?", (delta, g["variant_group_id"]))
         con.execute("INSERT INTO stock_adjustments (variant_group_id, qty_change, reason) VALUES (?, ?, ?)",
                     (g["variant_group_id"], delta, reason))
     else:
-        con.execute("UPDATE products SET stock = stock + ? WHERE id = ?", (delta, single_id))
+        con.execute("UPDATE products SET stock = ROUND(stock + ?, 3) WHERE id = ?", (delta, single_id))
 
 
 def _decrement_stock_on(con, product_id: int, qty: int):
     """Apply one sale line's stock change on an open connection. Does NOT
     commit — the caller decides the transaction boundary."""
+    qty = clean_qty(qty)               # a quantity may be a whole number or a decimal (0.5, 3.5)
     p = con.execute(
         """SELECT is_case, case_qty, case_product_id, case_variant_group_id,
                   alias_group_id, variant_group_id
@@ -1820,9 +1822,9 @@ def _decrement_stock_on(con, product_id: int, qty: int):
         return
 
     if p["is_case"] and p["case_variant_group_id"]:
-        units = (p["case_qty"] or 1) * qty
+        units = clean_qty((p["case_qty"] or 1) * qty)
         con.execute(
-            "UPDATE variant_groups SET stock = stock - ? WHERE id = ?",
+            "UPDATE variant_groups SET stock = ROUND(stock - ?, 3) WHERE id = ?",
             (units, p["case_variant_group_id"])
         )
         con.execute(
@@ -1831,11 +1833,11 @@ def _decrement_stock_on(con, product_id: int, qty: int):
             (p["case_variant_group_id"], -units)
         )
     elif p["is_case"] and p["case_product_id"]:
-        units = (p["case_qty"] or 1) * qty
+        units = clean_qty((p["case_qty"] or 1) * qty)
         _move_single_stock(con, p["case_product_id"], -units, "Sale")
     elif p["variant_group_id"]:
         con.execute(
-            "UPDATE variant_groups SET stock = stock - ? WHERE id = ?",
+            "UPDATE variant_groups SET stock = ROUND(stock - ?, 3) WHERE id = ?",
             (qty, p["variant_group_id"])
         )
         con.execute(
@@ -1846,7 +1848,7 @@ def _decrement_stock_on(con, product_id: int, qty: int):
     else:
         # Standalone or alias-group member — own stock
         con.execute(
-            "UPDATE products SET stock = stock - ? WHERE id = ?",
+            "UPDATE products SET stock = ROUND(stock - ?, 3) WHERE id = ?",
             (qty, product_id)
         )
 
@@ -1878,6 +1880,7 @@ def decrement_stock_batch(items):
 def _increment_stock_on(con, product_id: int, qty: int):
     """Apply one void/refund line's stock change on an open connection. Does NOT
     commit — the caller decides the transaction boundary."""
+    qty = clean_qty(qty)               # a quantity may be a whole number or a decimal (0.5, 3.5)
     p = con.execute(
         """SELECT is_case, case_qty, case_product_id, case_variant_group_id,
                   alias_group_id, variant_group_id
@@ -1888,9 +1891,9 @@ def _increment_stock_on(con, product_id: int, qty: int):
         return
 
     if p["is_case"] and p["case_variant_group_id"]:
-        units = (p["case_qty"] or 1) * qty
+        units = clean_qty((p["case_qty"] or 1) * qty)
         con.execute(
-            "UPDATE variant_groups SET stock = stock + ? WHERE id = ?",
+            "UPDATE variant_groups SET stock = ROUND(stock + ?, 3) WHERE id = ?",
             (units, p["case_variant_group_id"])
         )
         con.execute(
@@ -1899,11 +1902,11 @@ def _increment_stock_on(con, product_id: int, qty: int):
             (p["case_variant_group_id"], units)
         )
     elif p["is_case"] and p["case_product_id"]:
-        units = (p["case_qty"] or 1) * qty
+        units = clean_qty((p["case_qty"] or 1) * qty)
         _move_single_stock(con, p["case_product_id"], units, "Void/Refund")
     elif p["variant_group_id"]:
         con.execute(
-            "UPDATE variant_groups SET stock = stock + ? WHERE id = ?",
+            "UPDATE variant_groups SET stock = ROUND(stock + ?, 3) WHERE id = ?",
             (qty, p["variant_group_id"])
         )
         con.execute(
@@ -1913,7 +1916,7 @@ def _increment_stock_on(con, product_id: int, qty: int):
         )
     else:
         con.execute(
-            "UPDATE products SET stock = stock + ? WHERE id = ?",
+            "UPDATE products SET stock = ROUND(stock + ?, 3) WHERE id = ?",
             (qty, product_id)
         )
 
@@ -1958,7 +1961,7 @@ def adjust_stock(product_id: int, qty_change: int,
             return
 
         con.execute(
-            "UPDATE products SET stock = stock + ? WHERE id = ?",
+            "UPDATE products SET stock = ROUND(stock + ?, 3) WHERE id = ?",
             (qty_change, product_id)
         )
         con.execute(

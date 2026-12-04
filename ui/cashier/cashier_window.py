@@ -7,6 +7,8 @@ Layout:
   Topbar | [F1-F8 sidebar] | [Center: qty+search, results list, cart table, bottom btns] | [Right: cart nav, last change, totals]
 """
 
+from ui.shared.qty_spinbox import QtySpinBox
+from utils.quantity import clean_qty
 from html import escape
 
 from PyQt6.QtWidgets import (  # cashier_window
@@ -261,18 +263,16 @@ class CashierWindow(BaseWindow):
         qty_lbl = QLabel("Qty:")
         qty_lbl.setStyleSheet(f"color:{LABEL_TEXT};font-size:12px;")
 
-        self.qty_spinbox = QSpinBox()
-        self.qty_spinbox.setMinimum(1)
-        self.qty_spinbox.setMaximum(9999)
-        self.qty_spinbox.setValue(1)
-        self.qty_spinbox.setFixedWidth(64)
+        # whole numbers or decimals (0.5, 3.5): the quantity of one line
+        self.qty_spinbox = QtySpinBox()
+        self.qty_spinbox.setFixedWidth(78)
         self.qty_spinbox.setFixedHeight(32)
         self.qty_spinbox.setStyleSheet(f"""
-            QSpinBox{{background:white;color:{DARK_CARD};
+            QDoubleSpinBox{{background:white;color:{DARK_CARD};
             border:2px solid {AMBER};border-radius:6px;
             padding:0 6px;font-size:13px;}}
-            QSpinBox:focus{{border-color:{AMBER_DARK};}}
-            QSpinBox::up-button,QSpinBox::down-button{{width:16px;background:{DARK_2};border:none;}}
+            QDoubleSpinBox:focus{{border-color:{AMBER_DARK};}}
+            QDoubleSpinBox::up-button,QDoubleSpinBox::down-button{{width:16px;background:{DARK_2};border:none;}}
         """)
 
         # Enter in qty → jump to search
@@ -281,7 +281,7 @@ class CashierWindow(BaseWindow):
                 self.search_input.setFocus()
                 self.search_input.selectAll()
             else:
-                QSpinBox.keyPressEvent(self.qty_spinbox, event)
+                QtySpinBox.keyPressEvent(self.qty_spinbox, event)
         self.qty_spinbox.keyPressEvent = _qty_enter
 
         self.search_input = QLineEdit()
@@ -881,7 +881,8 @@ class CashierWindow(BaseWindow):
             self._add_to_cart(p, self.qty_spinbox.value())
             self.qty_spinbox.setValue(1)
 
-    def _add_to_cart(self, product: dict, qty: int = 1):
+    def _add_to_cart(self, product: dict, qty: int | float = 1):
+        qty   = clean_qty(qty)
         pid   = product["id"]
         # effective_* resolves group precedence (variant > alias > own) —
         # a variant/alias-group member's own selling_price/cost/discount
@@ -893,7 +894,7 @@ class CashierWindow(BaseWindow):
         # Merge if already in cart
         for item in self.cart:
             if item["id"] == pid:
-                item["qty"] += qty
+                item["qty"] = clean_qty(item["qty"] + qty)
                 self._apply_discount(item)
                 self._refresh_table(); self._update_totals(); return
 
@@ -966,13 +967,9 @@ class CashierWindow(BaseWindow):
         if row >= len(self.cart):
             return
         item = self.cart[row]
-        from PyQt6.QtWidgets import QSpinBox
-        editor = QSpinBox(self.cart_table)
-        editor.setMinimum(1)
-        editor.setMaximum(9999)
-        editor.setValue(item["qty"])
+        editor = QtySpinBox(self.cart_table, value=item["qty"])
         editor.setStyleSheet(f"""
-            QSpinBox {{
+            QDoubleSpinBox {{
                 background: {AMBER_BG};
                 border: 2px solid {AMBER};
                 border-radius: 4px;
@@ -986,7 +983,7 @@ class CashierWindow(BaseWindow):
         editor.selectAll()
 
         def _commit():
-            new_qty = editor.value()
+            new_qty = clean_qty(editor.value())
             item["qty"] = new_qty
             self._apply_discount(item)
             self.cart_table.removeCellWidget(row, col)
@@ -1050,10 +1047,11 @@ class CashierWindow(BaseWindow):
             self.cart.pop(row)
             self._refresh_table(); self._update_totals()
 
-    def _update_qty(self, row: int, new_qty: int):
+    def _update_qty(self, row: int, new_qty: int | float):
         """Called when inline qty spinbox changes."""
         if not (0 <= row < len(self.cart)): return
         item = self.cart[row]
+        new_qty = clean_qty(new_qty)
         item["qty"] = new_qty
         # Reapply discount for new qty
         self._apply_discount(item)
@@ -1182,9 +1180,7 @@ class CashierWindow(BaseWindow):
             self.cart_table.setItem(row, 0, cell(line_name(item)))
 
             # Inline qty spinbox
-            qty_spin = QSpinBox()
-            qty_spin.setMinimum(1); qty_spin.setMaximum(9999)
-            qty_spin.setValue(item["qty"])
+            qty_spin = QtySpinBox(value=item["qty"])       # whole numbers or decimals
             # Explicit fixed height, comfortably inside the 38px row height
             # set via setRowHeight() below. Left unset, a QSpinBox's natural
             # sizeHint (which includes its up/down buttons) varies by
@@ -1193,10 +1189,10 @@ class CashierWindow(BaseWindow):
             # initial "1" appearing cut off once the row is interacted with.
             qty_spin.setFixedHeight(30)
             qty_spin.setStyleSheet(f"""
-                QSpinBox{{background:transparent;color:{DARK_CARD};
+                QDoubleSpinBox{{background:transparent;color:{DARK_CARD};
                 border:none;font-size:12px;font-weight:600;}}
-                QSpinBox:focus{{background:white;border:1px solid {AMBER};border-radius:4px;}}
-                QSpinBox::up-button,QSpinBox::down-button{{width:14px;height:14px;}}
+                QDoubleSpinBox:focus{{background:white;border:1px solid {AMBER};border-radius:4px;}}
+                QDoubleSpinBox::up-button,QDoubleSpinBox::down-button{{width:14px;height:14px;}}
             """)
             # Qt centers the spinbox widget within its cell fine on its own,
             # but a QSpinBox defaults to left-aligned text — unlike every
@@ -1277,7 +1273,7 @@ class CashierWindow(BaseWindow):
                 # Merge if same description already in cart
                 for existing in self.cart:
                     if existing["name"] == item["name"] and existing["price"] == item["price"]:
-                        existing["qty"] += item["qty"]
+                        existing["qty"] = clean_qty(existing["qty"] + item["qty"])
                         existing["total"] = round(
                             (existing["price"] + existing["gct"]) * existing["qty"], 2
                         )

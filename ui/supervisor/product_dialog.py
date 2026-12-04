@@ -16,6 +16,7 @@ Usage:
 
 import sqlite3
 
+from utils.quantity import clean_qty
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QComboBox, QCheckBox, QFrame, QWidget, QMessageBox,
@@ -1270,8 +1271,8 @@ class ProductDialog(QDialog):
         stock = parent["effective_stock"] if parent else 0          # a variant member's stock is its group's
         whose = f"Group stock ({parent['variant_group_name']})" if parent and parent.get("variant_group_id") \
             else "Parent stock"
-        cases_avail = max(0, stock) // qty
-        remainder   = max(0, stock) % qty
+        cases_avail = int(max(0, stock) // qty)
+        remainder   = clean_qty(max(0, stock) % qty)
         txt = (f"{whose}: {stock} unit{'s' if stock != 1 else ''}  →  "
                f"~{cases_avail} case{'s' if cases_avail != 1 else ''} available")
         if stock < 0:
@@ -1359,7 +1360,7 @@ class ProductDialog(QDialog):
         stock = g["stock"]
         self.pool_stock_lbl.setText(
             f"Group stock: {stock} unit{'s' if stock != 1 else ''} available "
-            f"(~{stock // qty} case{'s' if stock // qty != 1 else ''})")
+            f"(~{int(stock // qty)} case{'s' if int(stock // qty) != 1 else ''})")
         self.pool_restock_add_btn.setEnabled(True)
         self.pool_restock_remove_btn.setEnabled(True)
         self.pool_restock_feedback.setText("")
