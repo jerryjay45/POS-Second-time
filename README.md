@@ -2,7 +2,7 @@
 
 A full-featured, open-source Point of Sale application for retail businesses, built with Python and PyQt6. Designed for thermal receipt printing, cash-drawer control, and offline-first operation: every till works fully on its own, with no network and no server.
 
-> **This is the final release of the Python version.** Development continues in a port to Rust, where new features will be added: weighted-product support for scales that print price-tag barcodes, and PostgreSQL for multi-PC setups. The Python version is complete as described below and will not get further features. The Rust version reads the same database files; see [For the Rust port](#for-the-rust-port).
+> **This is the final release of the Python version.** Development continues in the Rust port, [merchant-pos-v2](https://github.com/jerryjay45/merchant-pos-v2) (Rust with a Slint interface), where new features will be added: weighted-product support for scales that print price-tag barcodes, and PostgreSQL for multi-PC setups. The Python version is complete as described below and will not get further features. The Rust version reads and writes the same data folder, so a shop can move over gradually; see [For the Rust port](#for-the-rust-port).
 
 > **This project was built entirely with the assistance of [Claude](https://claude.ai), an AI assistant made by Anthropic. All architecture decisions, code, bug fixes, and documentation were produced through a collaborative conversation between the developer and Claude AI.**
 
@@ -280,7 +280,7 @@ All of these can be changed later from the Manager dashboard.
 
 Each POS computer is a terminal, and **each terminal runs on its own local databases**. Give every terminal a unique Terminal ID at setup so receipt numbers never clash (`T01-0001`, `T02-0001`).
 
-This version does **not** synchronise terminals: products, prices and sales entered on one till do not appear on another. The Manager → Data → PostgreSQL screen stores connection details, but nothing in this version connects to a server. Multi-PC operation on PostgreSQL is planned for the Rust version.
+This version does **not** synchronise terminals: products, prices and sales entered on one till do not appear on another. The Manager → Data → PostgreSQL screen stores connection details, but nothing in this version connects to a server. Multi-PC operation on PostgreSQL is planned for the [Rust version](https://github.com/jerryjay45/merchant-pos-v2).
 
 ---
 
@@ -319,7 +319,7 @@ Fields imported: product name, barcode, selling price, cost, GCT flag, group, di
 
 ## For the Rust port
 
-The Rust version opens the same files, so what it must read and write is written down:
+The Rust version, [merchant-pos-v2](https://github.com/jerryjay45/merchant-pos-v2), opens the same files, so what it must read and write is written down:
 
 - [docs/packaging.md](docs/packaging.md) is the contract for cases, singles and item groups: the columns, the pricing rules, and shared examples that both apps' tests must agree on.
 - **Session numbers:** `sessions.cashier_seq` is each cashier's own count (unique with `user_id`); the shown number is `C<cashier id>-<count>`. Older rows are numbered by id order.
