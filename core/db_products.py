@@ -744,13 +744,15 @@ def list_groupable_products(kind: str, group_id: int | None = None, search: str 
     members of this group first, then by name. Cases, and singles that follow a case, are left out:
     a case is priced from its single or its variant group, and a single that follows a case already
     has its master. `search` matches part of the name or barcode, ignoring case.
-    Each row: id, barcode, name, stock, in_group (already a member of THIS group), and where it sits
-    now if it is in some other group: other_kind ('alias'|'variant'), other_id, other_name."""
+    Each row: id, barcode, name, stock, price (what it sells for now, its group's price if it is in
+    one), in_group (already a member of THIS group), and where it sits now if it is in some other
+    group: other_kind ('alias'|'variant'), other_id, other_name."""
     col, _ = _kind_cols(kind)
     q = search.strip()
     with _conn() as con:
         rows = con.execute(
             f"""SELECT p.id, p.barcode, p.name, p.stock, p.group_id,
+                       COALESCE(vg.selling_price, ag.selling_price, p.selling_price) AS price,
                        (p.{col} IS NOT NULL AND p.{col} = ?) AS in_group,
                        p.alias_group_id, p.variant_group_id,
                        ag.name AS alias_name, vg.name AS variant_name
@@ -764,7 +766,7 @@ def list_groupable_products(kind: str, group_id: int | None = None, search: str 
     out = []
     for r in rows:
         d = {"id": r["id"], "barcode": r["barcode"], "name": r["name"], "stock": r["stock"] or 0,
-             "markup_group_id": r["group_id"],
+             "price": r["price"] or 0.0, "markup_group_id": r["group_id"],
              "in_group": bool(r["in_group"]), "other_kind": None, "other_id": None, "other_name": None}
         if r["alias_group_id"] and not (kind == "alias" and r["alias_group_id"] == group_id):
             d.update(other_kind="alias", other_id=r["alias_group_id"], other_name=r["alias_name"])
@@ -1001,6 +1003,48 @@ _PRODUCT_SELECT = """
 """.replace("{FOLLOW}", _FOLLOW_GROUP_SQL)
 
 
+# ── Product list filters (the Products tab) ─────────────────────────────────
+# (key, label) in the order the filter box shows them. Each clause works on the aliases the product
+# queries share: p = products, ag = alias group, vg = variant group.
+PRODUCT_FILTERS = (
+    ("all",          "All products"),
+    ("gct",          "With GCT"),
+    ("no_gct",       "Without GCT"),
+    ("cases",        "Cases"),
+    ("not_cases",    "Regular items (not cases)"),
+    ("has_case",     "Items that have a case"),
+    ("alias",        "In an alias group"),
+    ("variant",      "In a variant group"),
+    ("no_group",     "Not in an item group"),
+    ("out_of_stock", "Out of stock (0 or less)"),
+    ("no_cost",      "No cost set"),
+    ("no_price",     "No price set"),
+)
+
+_FILTER_SQL = {
+    "all":          "",
+    "gct":          " AND p.gct_applicable = 1",
+    "no_gct":       " AND p.gct_applicable = 0",
+    "cases":        " AND p.is_case = 1",
+    "not_cases":    " AND p.is_case = 0",
+    "has_case":     (" AND p.is_case = 0 AND EXISTS (SELECT 1 FROM products c"
+                     " WHERE c.is_case = 1 AND c.case_product_id = p.id)"),
+    "alias":        " AND p.alias_group_id IS NOT NULL",
+    "variant":      " AND p.variant_group_id IS NOT NULL",
+    "no_group":     " AND p.is_case = 0 AND p.alias_group_id IS NULL AND p.variant_group_id IS NULL",
+    "out_of_stock": " AND p.is_case = 0 AND COALESCE(vg.stock, p.stock) <= 0",
+    "no_cost":      " AND COALESCE(vg.cost, ag.cost, p.cost) <= 0",
+    "no_price":     " AND COALESCE(vg.selling_price, ag.selling_price, p.selling_price) <= 0",
+}
+
+
+def _filter_clause(filter_key: str) -> str:
+    try:
+        return _FILTER_SQL[filter_key or "all"]
+    except KeyError:
+        raise ValueError(f"Unknown product filter: {filter_key!r}")
+
+
 def get_products(search: str = "", group_id: int = None,
                  limit: int = 100, offset: int = 0,
                  exclude_cases: bool = False,
@@ -1008,8 +1052,11 @@ def get_products(search: str = "", group_id: int = None,
                  names_only: bool = False,
                  any_order: bool = False,
                  exclude_variant_members: bool = False,
-                 exclude_id: int | None = None) -> list[dict]:
-    """exclude_variant_members / exclude_id leave those products out IN THE QUERY, so a page of
+                 exclude_id: int | None = None,
+                 filter_key: str = "all") -> list[dict]:
+    """filter_key is one of PRODUCT_FILTERS (the Products tab's filter box; 'all' = no filter).
+
+    exclude_variant_members / exclude_id leave those products out IN THE QUERY, so a page of
     `limit` results is always `limit` usable products (filtering afterwards could leave a short or
     empty list while valid matches sat further down).
 
@@ -1030,6 +1077,7 @@ def get_products(search: str = "", group_id: int = None,
     if exclude_id is not None:
         q += " AND p.id != ?"
         params.append(exclude_id)
+    q += _filter_clause(filter_key)
     with _conn() as con:
         if search:
             for term in (search.split() if any_order else [search]):
@@ -1215,7 +1263,7 @@ def delete_product(product_id: int) -> bool:
 
 
 def count_products(search: str = "", group_id: int = None,
-                   exclude_cases: bool = False) -> int:
+                   exclude_cases: bool = False, filter_key: str = "all") -> int:
     q = """SELECT COUNT(*) FROM products p
            LEFT JOIN alias_groups   ag ON ag.id = p.alias_group_id
            LEFT JOIN variant_groups vg ON vg.id = p.variant_group_id
@@ -1223,6 +1271,7 @@ def count_products(search: str = "", group_id: int = None,
     params: list = []
     if exclude_cases:
         q += " AND p.is_case = 0"
+    q += _filter_clause(filter_key)
     with _conn() as con:
         if search:
             frag, sp = _search_clause(con, search)

@@ -8,6 +8,8 @@ follows a case, is never listed. Every colour is set here so the box never depen
 style (it went black on some Windows PCs with Qt's own boxes).
 """
 from __future__ import annotations
+from ui.shared.checkbox import table_checkbox_style
+from utils.currency import format_currency
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QPalette
@@ -167,13 +169,14 @@ class GroupFormDialog(QDialog):
         lay.addWidget(self.search)
 
         self.table = QTableWidget()
-        self.table.setColumnCount(4)
-        self.table.setHorizontalHeaderLabels(["In group", "Product", "Stock", "Now in"])
+        self.table.setColumnCount(5)
+        self.table.setHorizontalHeaderLabels(["In group", "Product", "Stock", "Price", "Now in"])
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed); self.table.setColumnWidth(0, 80)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed); self.table.setColumnWidth(2, 70)
-        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed); self.table.setColumnWidth(3, 210)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed); self.table.setColumnWidth(3, 90)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed); self.table.setColumnWidth(4, 190)
         self.table.verticalHeader().setVisible(False)
         self.table.setShowGrid(False)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -182,7 +185,8 @@ class GroupFormDialog(QDialog):
             f"QTableWidget{{background:{WHITE};color:{DARK_CARD};border:1px solid {BORDER};font-size:13px;}}"
             f"QTableWidget::item{{padding:4px 8px;border-bottom:1px solid {BORDER_LIGHT};color:{DARK_CARD};}}"
             f"QHeaderView::section{{background:{DARK_CARD};color:{AMBER};font-size:12px;font-weight:700;"
-            f"padding:6px 8px;border:none;}}")
+            f"padding:6px 8px;border:none;}}"
+            + table_checkbox_style())
         self.table.itemChanged.connect(self._on_item_changed)
         lay.addWidget(self.table, stretch=1)
 
@@ -308,7 +312,10 @@ class GroupFormDialog(QDialog):
             now = ""
             if r["other_name"]:
                 now = f"{r['other_kind']} group {r['other_name']}"
-            self.table.setItem(i, 3, QTableWidgetItem(now))
+            price = QTableWidgetItem(format_currency(r["price"]))
+            price.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.table.setItem(i, 3, price)
+            self.table.setItem(i, 4, QTableWidgetItem(now))
         self._building = False
         self._update_count(more)
 

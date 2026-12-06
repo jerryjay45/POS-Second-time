@@ -54,3 +54,21 @@ def make_checkbox(label: str, checked: bool = False, size: int = 17,
     cb.setCursor(Qt.CursorShape.PointingHandCursor)
     cb.setStyleSheet(checkbox_style(size, font_size))
     return cb
+
+
+def table_checkbox_style(size: int = 17) -> str:
+    """The same box and check mark for the ticks in a table (QTableWidgetItem check states).
+    A table that sets its own stylesheet loses the platform's tick box, and an unticked one then
+    vanishes (white on white); add this to that table's stylesheet."""
+    check = checkmark_png("#FFFFFF", size=size)
+    return (
+        f"QTableWidget::indicator{{width:{size}px;height:{size}px;"
+        f"border:1.5px solid {theme.BORDER};border-radius:4px;background:{theme.WHITE};}}"
+        f"QTableWidget::indicator:hover{{border-color:{theme.AMBER};}}"
+        f"QTableWidget::indicator:checked{{background:{theme.AMBER};"
+        f"border-color:{theme.AMBER};image:url({check});}}"
+        f"QTableWidget::indicator:checked:hover{{background:{theme.AMBER_DARK};"
+        f"border-color:{theme.AMBER_DARK};}}"
+        f"QTableWidget::indicator:disabled{{background:{theme.BORDER_LIGHT};"
+        f"border-color:{theme.BORDER_LIGHT};}}"
+    )

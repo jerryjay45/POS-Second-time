@@ -15,9 +15,12 @@ from ui.shared.theme import (
     GREEN, LABEL_TEXT, MUTED, RED, WARM_WHITE, WHITE
 )
 from core.db_products import (
-    get_alias_groups, add_alias_group, delete_alias_group,
-    get_variant_groups, add_variant_group, delete_variant_group, group_usage,
+    get_alias_groups, add_alias_group, delete_alias_group, get_alias_group_by_id,
+    get_variant_groups, add_variant_group, delete_variant_group, get_variant_group_by_id,
+    list_item_groups, group_usage,
 )
+
+_LIST_LIMIT = 50          # groups shown in the list at once; the rest are found by typing
 
 
 class SearchableGroupCombo(QWidget):
@@ -30,12 +33,15 @@ class SearchableGroupCombo(QWidget):
     """
     selectionChanged = pyqtSignal(object, str)   # (id or None, name)
 
-    def __init__(self, type_: str, parent=None):
+    def __init__(self, type_: str, parent=None, allow_manage: bool = True):
         """
-        type_ : 'alias' or 'variant'
+        type_        : 'alias' or 'variant'
+        allow_manage : show "New group" and "Delete" in the list. Turn it off where the person is
+                       only choosing a group (for example the group a case is made of).
         """
         super().__init__(parent)
         assert type_ in ("alias", "variant"), f"unknown group type: {type_}"
+        self._allow_manage = allow_manage
         self._type        = type_
         self._selected_id = None
         self._selected_nm = ""
@@ -144,6 +150,10 @@ class SearchableGroupCombo(QWidget):
         """)
         self._list.itemClicked.connect(self._on_item_clicked)
         pl.addWidget(self._list)
+        self._more_lbl = QLabel("")
+        self._more_lbl.setStyleSheet(f"color: {MUTED}; font-size: 11px; background: transparent; border: none;")
+        self._more_lbl.setVisible(False)
+        pl.addWidget(self._more_lbl)
 
         # Divider
         div = QFrame()
@@ -187,6 +197,12 @@ class SearchableGroupCombo(QWidget):
             cur is not None and cur.data(Qt.ItemDataRole.UserRole) is not None))
         pl.addWidget(self._del_btn)
 
+        if not self._allow_manage:
+            self._search.setPlaceholderText("🔍  Search groups…")
+            self._new_btn.setVisible(False)
+            self._del_btn.setVisible(False)
+            div.setVisible(False)
+
         self._popup.setFixedWidth(300)
         self._refresh_list()
 
@@ -205,13 +221,12 @@ class SearchableGroupCombo(QWidget):
                 f"color: {DARK_CARD}", f"color: {MUTED}"
             ))
             return
-        for pg in self._get_groups():
-            if pg["id"] == group_id:
-                self._selected_id = group_id
-                self._selected_nm = pg["name"]
-                self._trigger.setText(pg["name"])
-                self._update_trigger_style(selected=True)
-                return
+        pg = (get_alias_group_by_id if self._type == "alias" else get_variant_group_by_id)(group_id)
+        if pg:
+            self._selected_id = group_id
+            self._selected_nm = pg["name"]
+            self._trigger.setText(pg["name"])
+            self._update_trigger_style(selected=True)
 
     def clear_value(self):
         self.set_value(None)
@@ -240,14 +255,18 @@ class SearchableGroupCombo(QWidget):
         none_item.setData(Qt.ItemDataRole.UserRole, None)
         none_item.setForeground(QColor(MUTED))
         self._list.addItem(none_item)
-        for pg in self._get_groups():
-            if filter_text and filter_text not in pg["name"]:
-                continue
+        # Only one page is ever loaded: the matching groups come from the database, so a shop with
+        # thousands of groups opens this list as fast as one with ten.
+        groups = list_item_groups(self._type, filter_text, limit=_LIST_LIMIT + 1)
+        more = len(groups) > _LIST_LIMIT
+        for pg in groups[:_LIST_LIMIT]:
             item = QListWidgetItem(pg["name"])
             item.setData(Qt.ItemDataRole.UserRole, pg["id"])
             if pg["id"] == self._selected_id:
                 item.setSelected(True)
             self._list.addItem(item)
+        self._more_lbl.setText(f"Showing the first {_LIST_LIMIT}: type to narrow the list.")
+        self._more_lbl.setVisible(more)
 
     def _filter_list(self, text: str):
         self._refresh_list(filter_text=text.upper())

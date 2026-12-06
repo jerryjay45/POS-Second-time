@@ -163,6 +163,17 @@ class SupervisorWindow(BaseWindow):
             self._load_products(""),
         ))
 
+        # Filter the list: products with GCT, cases, in a group, out of stock...
+        from core.db_products import PRODUCT_FILTERS
+        self.product_filter = QComboBox()
+        self.product_filter.setFixedHeight(36)
+        self.product_filter.setMinimumWidth(200)
+        self.product_filter.setToolTip("Show only some of the products")
+        for key, label in PRODUCT_FILTERS:
+            self.product_filter.addItem(label, key)
+        self.product_filter.currentIndexChanged.connect(self._on_product_filter_changed)
+        self._style_product_filter()
+
         refresh_btn = self._outline_btn("↻  Refresh")
         refresh_btn.setFixedHeight(36)
         refresh_btn.clicked.connect(lambda: (setattr(self, '_pg_page', 0), self._load_products(self.product_search.text())))
@@ -179,6 +190,7 @@ class SupervisorWindow(BaseWindow):
 
         tb.addWidget(self.product_search, stretch=1)
         tb.addWidget(clr_btn)
+        tb.addWidget(self.product_filter)
         tb.addSpacing(4)
         tb.addWidget(refresh_btn)
         tb.addWidget(recalc_btn)
@@ -198,7 +210,7 @@ class SupervisorWindow(BaseWindow):
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         self.product_table.setColumnWidth(3, 100)  # was 80 — same
         hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.product_table.setColumnWidth(4, 80)
+        self.product_table.setColumnWidth(4, 112)   # wide enough for 'GCT  ·  CASE'
         hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         self.product_table.setColumnWidth(5, 110)
         self.product_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -240,14 +252,16 @@ class SupervisorWindow(BaseWindow):
     def _load_products(self, search=""):
         from core.db_products import count_products
         self._pg_search = search
-        total   = count_products(search=search)
+        filter_key = self.product_filter.currentData() or "all"
+        total   = count_products(search=search, filter_key=filter_key)
         pages   = max(1, (total + self._pg_per_page - 1) // self._pg_per_page)
         self._pg_page = min(self._pg_page, pages - 1)
 
         products = get_products(
             search=search,
             limit=self._pg_per_page,
-            offset=self._pg_page * self._pg_per_page
+            offset=self._pg_page * self._pg_per_page,
+            filter_key=filter_key,
         )
 
         self.product_table.setRowCount(0)
@@ -306,7 +320,8 @@ class SupervisorWindow(BaseWindow):
             self.product_table.setCellWidget(row, 5, act)
 
         # Update pagination controls
-        self._pg_label.setText(f"Page {self._pg_page + 1} of {pages}  ({total} products)")
+        shown = "" if filter_key == "all" else f"  ·  {self.product_filter.currentText()}"
+        self._pg_label.setText(f"Page {self._pg_page + 1} of {pages}  ({total} product{'s' if total != 1 else ''}{shown})")
         self._pg_prev_btn.setEnabled(self._pg_page > 0)
         self._pg_next_btn.setEnabled(self._pg_page < pages - 1)
 
@@ -318,6 +333,18 @@ class SupervisorWindow(BaseWindow):
     def _next_page(self):
         self._pg_page += 1
         self._load_products(self._pg_search)
+
+    def _on_product_filter_changed(self, _index=None):
+        self._pg_page = 0
+        self._style_product_filter()
+        self._load_products(self.product_search.text().strip())
+
+    def _style_product_filter(self):
+        """Plain when showing everything, amber-edged while a filter is on, so it is not forgotten."""
+        active = (self.product_filter.currentData() or "all") != "all"
+        base = self._combo_style()
+        self.product_filter.setStyleSheet(
+            base + (f"QComboBox{{border:1.5px solid {AMBER};background:{AMBER_BG};font-weight:600;}}" if active else ""))
 
     def _search_products(self):
         self._pg_page = 0   # reset to first page on new search
@@ -389,16 +416,26 @@ class SupervisorWindow(BaseWindow):
         left = QFrame(); left.setFixedWidth(240)
         left.setStyleSheet(f"background:{WHITE};border-radius:10px;border:1px solid {BORDER};")
         ll = QVBoxLayout(left); ll.setContentsMargins(10,10,10,10); ll.setSpacing(6)
-        ll.addWidget(self._section_lbl("Cashiers"))
+        ll.addWidget(self._section_lbl("Users"))
+        srow = QHBoxLayout(); srow.setSpacing(6)
         self.rpt_cashier_search = QLineEdit()
-        self.rpt_cashier_search.setPlaceholderText("🔍  Search cashier…")
+        self.rpt_cashier_search.setPlaceholderText("🔍  Search name or role…")
         self.rpt_cashier_search.setFixedHeight(30)
         self.rpt_cashier_search.setStyleSheet(self._input_style())
         self.rpt_cashier_search.textChanged.connect(self._rpt_filter_cashiers)
-        ll.addWidget(self.rpt_cashier_search)
-        self.rpt_cashier_list = QTableWidget(); self.rpt_cashier_list.setColumnCount(1)
-        self.rpt_cashier_list.setHorizontalHeaderLabels(["Name"])
+        srow.addWidget(self.rpt_cashier_search, stretch=1)
+        self.rpt_users_refresh_btn = self._outline_btn("↻")
+        self.rpt_users_refresh_btn.setFixedSize(30, 30)
+        self.rpt_users_refresh_btn.setStyleSheet(self.rpt_users_refresh_btn.styleSheet().replace("padding:0 14px", "padding:0"))
+        self.rpt_users_refresh_btn.setToolTip("Reload the list of users")
+        self.rpt_users_refresh_btn.clicked.connect(self._rpt_reload_users)
+        srow.addWidget(self.rpt_users_refresh_btn)
+        ll.addLayout(srow)
+        self.rpt_cashier_list = QTableWidget(); self.rpt_cashier_list.setColumnCount(2)
+        self.rpt_cashier_list.setHorizontalHeaderLabels(["Name", "Role"])
         self.rpt_cashier_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.rpt_cashier_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.rpt_cashier_list.setColumnWidth(1, 86)
         self.rpt_cashier_list.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.rpt_cashier_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.rpt_cashier_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -459,16 +496,46 @@ class SupervisorWindow(BaseWindow):
         self._rpt_all_cashiers = get_users()   # all roles
         self._rpt_fill_cashier_list(self._rpt_all_cashiers)
 
+    # what each role is called in the list, and its colour: the list holds every kind of user
+    _RPT_ROLE_TAGS = {"cashier": ("CASHIER", GREEN), "supervisor": ("SUPERVISOR", BLUE),
+                      "manager": ("MANAGER", AMBER_DARK)}
+
     def _rpt_fill_cashier_list(self, cashiers):
         self.rpt_cashier_list.setRowCount(0)
         for i, c in enumerate(cashiers):
             self.rpt_cashier_list.insertRow(i); self.rpt_cashier_list.setRowHeight(i, 38)
             item = QTableWidgetItem(c["full_name"]); item.setData(Qt.ItemDataRole.UserRole, c["id"])
             item.setForeground(QColor(DARK_CARD)); self.rpt_cashier_list.setItem(i, 0, item)
+            tag, color = self._RPT_ROLE_TAGS.get(c.get("role"), ((c.get("role") or "").upper(), MUTED))
+            role = QTableWidgetItem(tag)
+            role.setForeground(QColor(color))
+            f = role.font(); f.setBold(True); f.setPointSizeF(max(7.0, f.pointSizeF() - 1.5)); role.setFont(f)
+            self.rpt_cashier_list.setItem(i, 1, role)
 
     def _rpt_filter_cashiers(self, text):
-        f = [c for c in self._rpt_all_cashiers if text.lower() in c["full_name"].lower()] if text else self._rpt_all_cashiers
+        t = (text or "").strip().lower()
+        f = [c for c in self._rpt_all_cashiers
+             if t in c["full_name"].lower() or t in (c.get("role") or "").lower()
+             or t in (c.get("username") or "").lower()] if t else self._rpt_all_cashiers
         self._rpt_fill_cashier_list(f)
+
+    def _rpt_reload_users(self):
+        """The refresh button beside the search: re-read the users (one may have been added or renamed)
+        and keep the search text and the highlighted user."""
+        from core.db_users import get_users
+        keep = self._rpt_selected_cashier_id
+        self._rpt_all_cashiers = get_users()
+        self.rpt_cashier_list.blockSignals(True)
+        self.rpt_cashier_list.selectionModel().blockSignals(True)
+        try:
+            self._rpt_filter_cashiers(self.rpt_cashier_search.text())
+            for r in range(self.rpt_cashier_list.rowCount()):
+                if self.rpt_cashier_list.item(r, 0).data(Qt.ItemDataRole.UserRole) == keep:
+                    self.rpt_cashier_list.selectRow(r)
+                    break
+        finally:
+            self.rpt_cashier_list.selectionModel().blockSignals(False)
+            self.rpt_cashier_list.blockSignals(False)
 
     def _rpt_on_cashier_selected(self):
         row = self.rpt_cashier_list.currentRow()

@@ -345,7 +345,7 @@ class TypeBar(unittest.TestCase):
         d.type_case.click()
         d.made_of.setCurrentIndex(2); d._on_made_of_changed()
         c = d.f_case_variant_group_combo
-        c.setCurrentIndex(c.findData(vg)); d.f_case_qty2.setValue(12)
+        c.set_value(vg); d._on_case_variant_group_changed(); d.f_case_qty2.setValue(12)
         d._save()
         self.assertEqual(d.result(), 1)
         case = P.get_product_by_barcode(d.f_barcode[1].text())

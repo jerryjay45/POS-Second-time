@@ -37,6 +37,10 @@ def main():
     app.setApplicationName("Merchant POS Systems")
     app.setApplicationVersion("1.0.0")
 
+    # Every message box gets the same readable look, whichever tab shows it
+    from ui.shared.msgbox_style import install_message_box_style
+    install_message_box_style(app)
+
     # Attach signal bus so any window can broadcast/listen
     app._signals = _AppSignals()
     app.session_closed = app._signals.session_closed

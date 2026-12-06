@@ -49,7 +49,8 @@ def new_group_case(gid, units=24, follow=False):
     d.f_barcode[1].setText(_bc()); d.f_name[1].setText(f"CASE {gid}"); d.f_cost[1].setText("0")
     d.type_case.click()
     d.made_of.setCurrentIndex(2); d._on_made_of_changed()
-    d.f_case_variant_group_combo.setCurrentIndex(d.f_case_variant_group_combo.findData(gid))
+    d.f_case_variant_group_combo.set_value(gid)
+    d._on_case_variant_group_changed()
     d.f_case_qty2.setValue(units)
     if follow:
         d.f_case_disc_src.setCurrentIndex(d.f_case_disc_src.findData("group"))
@@ -84,7 +85,7 @@ class CaseOfAVariantGroup(unittest.TestCase):
         self.assertTrue(e.case_mode2_frame.isVisibleTo(e), "variant-group panel shows on edit")
         self.assertFalse(e.case_mode1_frame.isVisibleTo(e), "the single-parent field stays hidden")
         self.assertEqual(e.made_of.currentData(), "group")
-        self.assertEqual((e.f_case_variant_group_combo.currentData(), e.f_case_qty2.value()), (gid, 24))
+        self.assertEqual((e.f_case_variant_group_combo.selected_id(), e.f_case_qty2.value()), (gid, 24))
         self.assertEqual(e.f_case_disc_src.currentData(), "group")
         self.assertEqual(e.f_disc1_qty.value(), 3)
 

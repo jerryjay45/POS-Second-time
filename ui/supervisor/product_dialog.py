@@ -440,10 +440,9 @@ class ProductDialog(QDialog):
 
         m2_left.addWidget(self._flabel("Variant Group"))
         m2_grp_row = QHBoxLayout(); m2_grp_row.setSpacing(6)
-        self.f_case_variant_group_combo = QComboBox()
-        self.f_case_variant_group_combo.setStyleSheet(self._combo_style())
-        self.f_case_variant_group_combo.setMinimumHeight(32)
-        self.f_case_variant_group_combo.currentIndexChanged.connect(self._on_case_variant_group_changed)
+        # a searchable list (one page at a time), not a drop-down that holds every group
+        self.f_case_variant_group_combo = SearchableGroupCombo("variant", allow_manage=False)
+        self.f_case_variant_group_combo.selectionChanged.connect(self._on_case_variant_group_changed)
         m2_grp_row.addWidget(self.f_case_variant_group_combo, stretch=1)
         new_grp_btn = QPushButton("＋")
         new_grp_btn.setFixedSize(32, 32)
@@ -752,7 +751,7 @@ class ProductDialog(QDialog):
         # Case Item = this product is a case of a single (or variant group) that already exists.
         is_case             = self.t_case.isChecked()
         is_variant_mode     = is_case and self.case_mode_variant.isChecked()
-        case_variant_group_id = self.f_case_variant_group_combo.currentData() if is_variant_mode else None
+        case_variant_group_id = self.f_case_variant_group_combo.selected_id() if is_variant_mode else None
         case_product_id     = self.f_case_parent.selected_id() if (is_case and not is_variant_mode) else None
         if is_case:
             case_qty = self.f_case_qty2.value() if is_variant_mode else self.f_case_qty.value()
@@ -1314,19 +1313,12 @@ class ProductDialog(QDialog):
     # ── Mode 2 helpers (case linked to a variant group) ─────────────────────
 
     def _populate_case_variant_group_combo(self, select_id: int = None):
-        self.f_case_variant_group_combo.blockSignals(True)
-        self.f_case_variant_group_combo.clear()
-        self.f_case_variant_group_combo.addItem("— Select variant group —", None)
-        for g in get_variant_groups():
-            self.f_case_variant_group_combo.addItem(g["name"], g["id"])
-            if g["id"] == select_id:
-                self.f_case_variant_group_combo.setCurrentIndex(
-                    self.f_case_variant_group_combo.count() - 1)
-        self.f_case_variant_group_combo.blockSignals(False)
+        """Show `select_id` as the chosen group (the list itself is searched, not filled here)."""
+        self.f_case_variant_group_combo.set_value(select_id)
         self._on_case_variant_group_changed()
 
     def _on_case_variant_group_changed(self, *_):
-        gid = self.f_case_variant_group_combo.currentData()
+        gid = self.f_case_variant_group_combo.selected_id()
         if not gid:
             self.case_grp_info_lbl.setText("")
             self.pool_stock_lbl.setText("Select a variant group to see its stock.")
@@ -1370,7 +1362,7 @@ class ProductDialog(QDialog):
 
     def _case_is_variant_mode(self) -> bool:
         return bool(self.t_case.isChecked() and self.case_mode_variant.isChecked()
-                    and self.f_case_variant_group_combo.currentData())
+                    and self.f_case_variant_group_combo.selected_id())
 
     def _case_follows_group_discount(self) -> bool:
         """True when this case should carry no discount of its own and follow its variant group's."""
@@ -1399,7 +1391,7 @@ class ProductDialog(QDialog):
             return
         follow = self._case_follows_group_discount()
         if follow:
-            g = get_variant_group_by_id(self.f_case_variant_group_combo.currentData())
+            g = get_variant_group_by_id(self.f_case_variant_group_combo.selected_id())
             self._set_disc_widgets(g)
         elif getattr(self, "_disc_showing_group", False):
             self._set_disc_widgets(None)        # leaving the group's values: start the custom ones clean
@@ -1455,7 +1447,7 @@ class ProductDialog(QDialog):
         self._populate_case_variant_group_combo(select_id=new_id)
 
     def _case_variant_group_restock_add(self):
-        gid = self.f_case_variant_group_combo.currentData()
+        gid = self.f_case_variant_group_combo.selected_id()
         if not gid: return
         qty = self.pool_restock_qty.value()
         adjust_variant_group_stock(gid, qty, "Restock", self.user["id"])
@@ -1464,7 +1456,7 @@ class ProductDialog(QDialog):
         self.pool_restock_feedback.setText(f"✓  Added {qty} unit{'s' if qty != 1 else ''} to group stock.")
 
     def _case_variant_group_restock_remove(self):
-        gid = self.f_case_variant_group_combo.currentData()
+        gid = self.f_case_variant_group_combo.selected_id()
         if not gid: return
         qty = self.pool_restock_qty.value()
         adjust_variant_group_stock(gid, -qty, "Correction", self.user["id"])
