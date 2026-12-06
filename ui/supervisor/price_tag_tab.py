@@ -5,6 +5,7 @@ Adapted from the standalone DBF Price Tag Printer — same drawing engine.
 """
 
 from __future__ import annotations
+from ui.shared.checkbox import table_checkbox_style
 
 import os
 from datetime import datetime
@@ -783,4 +784,5 @@ class PriceTagTab(QWidget):
                 f"QTableWidget::item{{padding:6px 8px;border-bottom:1px solid {BORDER_LIGHT};}}"
                 f"QTableWidget::item:selected{{background:#FEF9EC;color:{DARK_CARD};}}"
                 f"QHeaderView::section{{background:{DARK_CARD};color:{AMBER};font-size:11px;"
-                f"font-weight:700;padding:6px 8px;border:none;border-right:1px solid #444;}}")
+                f"font-weight:700;padding:6px 8px;border:none;border-right:1px solid #444;}}"
+                + table_checkbox_style())

@@ -6,6 +6,7 @@ restore.  All the real work happens in core/backup.py; this file is only the
 screen.  Backups run on a background thread so the till never freezes.
 """
 from __future__ import annotations
+from ui.shared.checkbox import table_checkbox_style
 
 import os
 from datetime import datetime
@@ -45,7 +46,8 @@ def _table_css() -> str:
     return (f"QTableWidget{{background:{WHITE};border:1px solid {BORDER};border-radius:8px;"
             f"gridline-color:{BORDER_LIGHT};font-size:12px;color:{DARK_CARD};}}"
             f"QHeaderView::section{{background:{WARM_WHITE};color:{LABEL_TEXT};border:none;"
-            f"border-bottom:1px solid {BORDER};padding:6px;font-size:11px;font-weight:700;}}")
+            f"border-bottom:1px solid {BORDER};padding:6px;font-size:11px;font-weight:700;}}"
+            + table_checkbox_style())
 
 
 def _human_size(n: int) -> str:
