@@ -99,7 +99,7 @@ class CashierPrefsTests(unittest.TestCase):
 
     def test_defaults(self):
         self.assertEqual(CP.load(900), {"search_mode": "hybrid", "after_add": "keep",
-                                        "return_mode": "hybrid"})
+                                        "return_mode": "hybrid", "print_receipt": "default"})
 
     def test_each_cashier_has_their_own(self):
         CP.save(901, search_mode="name")

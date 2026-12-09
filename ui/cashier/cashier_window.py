@@ -698,7 +698,9 @@ class CashierWindow(BaseWindow):
         self.search_input.setFocus()
 
     def _open_search_settings(self):
-        dlg = SearchSettingsDialog(self._prefs, self.user["full_name"], parent=self)
+        dlg = SearchSettingsDialog(self._prefs, self.user["full_name"], parent=self,
+                                   receipt_locked=cashier_prefs.receipt_lock(self.user),
+                                   shop_prints=get_bool("checkout_print_receipt_default", True))
         if dlg.exec():
             cashier_prefs.save(self.user["id"], **dlg.values())
             self._prefs = cashier_prefs.load(self.user["id"])

@@ -448,6 +448,17 @@ class ManagerWindow(SupervisorWindow):
             "Allow cashiers to edit item quantity directly in the cart",
             "When enabled, cashiers can double-click the Qty cell in the cart to change the quantity.")
         pb.addLayout(g)
+        self.perm_print_default, g = self._toggle_block(
+            "Print a receipt at checkout by default",
+            "When enabled, the Print receipt box at checkout starts ticked for every sale. "
+            "When disabled it starts unticked and no receipt prints unless the cashier ticks it.")
+        pb.addLayout(g)
+        self.perm_cashier_skip, g = self._toggle_block(
+            "Allow cashiers to tick or untick Print receipt at checkout",
+            "When disabled, cashiers cannot change it: it stays at the default above. "
+            "Supervisors and managers can always change it. A cash sale still opens the drawer "
+            "when no receipt is printed.")
+        pb.addLayout(g)
         lay.addWidget(box)
         page = self._settings_footer(scroll, fw, lay, "perm_feedback", "💾  Save Permissions", self._perm_save)
         self._perm_load(); self._perm_clean = self._perm_state()
@@ -766,6 +777,8 @@ class ManagerWindow(SupervisorWindow):
         self.perm_require_remove_auth.setChecked(get_bool("require_remove_auth", False))
         self.perm_session_gate.setChecked(get_bool("session_gate", False))
         self.perm_cart_qty_edit.setChecked(get_bool("allow_cart_qty_edit", False))
+        self.perm_print_default.setChecked(get_bool("checkout_print_receipt_default", True))
+        self.perm_cashier_skip.setChecked(get_bool("cashier_can_skip_receipt", True))
 
     def _stk_load(self):
         from core.db_config import get_bool, get_int
@@ -803,7 +816,8 @@ class ManagerWindow(SupervisorWindow):
 
     def _perm_state(self):
         return (self.perm_require_remove_auth.isChecked(), self.perm_session_gate.isChecked(),
-                self.perm_cart_qty_edit.isChecked())
+                self.perm_cart_qty_edit.isChecked(), self.perm_print_default.isChecked(),
+                self.perm_cashier_skip.isChecked())
 
     def _stk_state(self):
         return (self.perm_stock_tracking.isChecked(), self.perm_low_stock.isChecked(),
@@ -911,7 +925,9 @@ class ManagerWindow(SupervisorWindow):
         try:
             set_many({"require_remove_auth": "1" if self.perm_require_remove_auth.isChecked() else "0",
                       "session_gate":        "1" if self.perm_session_gate.isChecked() else "0",
-                      "allow_cart_qty_edit": "1" if self.perm_cart_qty_edit.isChecked() else "0"})
+                      "allow_cart_qty_edit": "1" if self.perm_cart_qty_edit.isChecked() else "0",
+                      "checkout_print_receipt_default": "1" if self.perm_print_default.isChecked() else "0",
+                      "cashier_can_skip_receipt": "1" if self.perm_cashier_skip.isChecked() else "0"})
             self._perm_clean = self._perm_state()
             self._flash("perm_feedback", "✓  Permissions saved.")
         except Exception as e:

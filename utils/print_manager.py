@@ -175,7 +175,7 @@ def _send_to_printer(printer, text: str, build, cash_drawer):
             kick()                          # first, so the drawer is open while the receipt prints
         if data is not None:
             p.print_bytes(data)
-        else:
+        elif text is not None:              # text None = no receipt, the drawer pulse only
             p.print_text(text)
         if cash_drawer and cash_drawer != "before":
             kick()
@@ -284,6 +284,20 @@ def _queue_job(printer, text: str, build, cash_drawer: bool = False, label: str 
     _pool.start(_PrintJob(printer, text, build, cash_drawer, _bridge, label))
 
 
+def _drawer_only_background(cash_drawer) -> bool:
+    """No receipt, but open the drawer if the sale calls for it: one tiny pulse on the print worker,
+    in any print mode. Returns True when there was nothing to do or the pulse was queued."""
+    if not cash_drawer:
+        return True
+    try:
+        from utils.thermal_printer import ThermalPrinter
+        _queue_job(ThermalPrinter.from_config(1), None, None, cash_drawer)
+        return True
+    except Exception as e:
+        print(f"[PrintManager] Could not queue the drawer pulse: {e}")
+        return False
+
+
 def _auto_print_background(text: str, lines: list | None = None,
                            cash_drawer: bool = False) -> bool:
     """Queue a raw-mode print on the worker thread and return immediately.
@@ -371,8 +385,12 @@ def _dialog_print(text: str, parent=None, lines: list | None = None,
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
-def print_receipt(receipt: dict, parent=None) -> bool:
-    """Auto-print sale receipt at checkout — no dialog."""
+def print_receipt(receipt: dict, parent=None, print_it: bool = True) -> bool:
+    """Auto-print sale receipt at checkout — no dialog.
+
+    print_it=False (the cashier unticked "Print receipt"): no paper receipt, but everything else
+    still happens. The text copy is saved, the cash drawer still opens on a cash/split sale, and the
+    pickup ticket still prints when a pickup printer is set up."""
     try:
         from core.db_config import get as cfg_get
         from utils.receipt_formatter import format_sale, format_sale_lines
@@ -388,7 +406,9 @@ def print_receipt(receipt: dict, parent=None) -> bool:
             cfg_get("cash_drawer_kick_on_cash_sale", "0").strip() == "1"
             and receipt["payment_method"] in ("cash", "split")
         )
-        if cfg_get("receipt_printer_mode", "raw").strip() == "raw":
+        if not print_it:
+            ok = _drawer_only_background(cash_drawer)
+        elif cfg_get("receipt_printer_mode", "raw").strip() == "raw":
             # Checkout path: don't make the cashier wait for the printer.
             ok = _auto_print_background(text, lines=lines, cash_drawer=cash_drawer)
         else:
