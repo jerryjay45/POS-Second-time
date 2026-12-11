@@ -390,6 +390,9 @@ class LoginWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Merchant POS Systems")
         self.setMinimumSize(480, 520)
+        self._next = None          # the dashboard that is open, if any
+        self._token = None         # identifies that dashboard (see _on_login)
+        self._logging_in = False
         self._build_ui()
         self._center_on_screen()
 
@@ -425,6 +428,11 @@ class LoginWindow(QMainWindow):
     # ── Routing ───────────────────────────────────────────────────────────────
 
     def _on_login(self, user: dict):
+        # One dashboard at a time. A second login while one is open (a double-click or Enter held
+        # down, or a login that arrives while the dashboard is still being built) is ignored,
+        # instead of opening a second window over the first.
+        if getattr(self, "_logging_in", False) or (self._next is not None and self._next.isVisible()):
+            return
         role = user.get("role", "cashier")
 
         if role == "cashier":
@@ -434,25 +442,72 @@ class LoginWindow(QMainWindow):
                     "No active session. Ask your supervisor to open one before you log in."
                 )
                 return
-            from ui.cashier.cashier_window import CashierWindow
-            self._next = CashierWindow(user)
+            builder = self._make_cashier
         elif role == "supervisor":
-            from ui.supervisor.supervisor_window import SupervisorWindow
-            self._next = SupervisorWindow(user)
+            builder = self._make_supervisor
         elif role == "manager":
-            from ui.manager.manager_window import ManagerWindow
-            self._next = ManagerWindow(user)
+            builder = self._make_manager
         else:
             self.card._show_error(f"Unknown role: {role}")
             return
 
-        self._next.showMaximized()
+        self._logging_in = True
+        try:
+            window = builder(user)
+        finally:
+            self._logging_in = False
+
+        # The window from the last login is finished with: let it go now, so nothing is left to
+        # be cleaned up at some random later moment (see _on_window_destroyed).
+        self._release_current_window()
+        self._next = window
+        window.showMaximized()
         self.hide()
 
-        # Re-show login when the next window is closed
-        self._next.destroyed.connect(self.show)
-        self._next.logout_requested.connect(self._handle_logout)
+        # Back to the login screen when this window logs out or goes away. The 'went away'
+        # signal can arrive late, so each login gets its own token and only the window that is
+        # current when the signal arrives is allowed to bring the login screen back.
+        token = self._token = object()
+        window.logout_requested.connect(self._handle_logout)
+        window.destroyed.connect(lambda *_a, t=token: self._on_window_destroyed(t))
+
+    @staticmethod
+    def _make_cashier(user):
+        from ui.cashier.cashier_window import CashierWindow
+        return CashierWindow(user)
+
+    @staticmethod
+    def _make_supervisor(user):
+        from ui.supervisor.supervisor_window import SupervisorWindow
+        return SupervisorWindow(user)
+
+    @staticmethod
+    def _make_manager(user):
+        from ui.manager.manager_window import ManagerWindow
+        return ManagerWindow(user)
+
+    def _release_current_window(self):
+        """Forget the current dashboard and have Qt delete it. Its 'destroyed' signal then finds no
+        matching token and does nothing."""
+        old, self._next, self._token = self._next, None, None
+        if old is not None:
+            try:
+                old.deleteLater()
+            except RuntimeError:          # already deleted
+                pass
+
+    def _on_window_destroyed(self, token):
+        """A dashboard was destroyed. Show the login screen again only if it was the current one."""
+        if token is self._token:
+            self._token = None
+            self._next = None
+            try:
+                self.show()
+            except RuntimeError:          # the program is shutting down and this window is gone too
+                pass
 
     def _handle_logout(self):
-        """Called when any dashboard emits logout_requested."""
+        """Called when any dashboard emits logout_requested. The dashboard closes itself right
+        after emitting this, so it is deleted on the next turn of the event loop, not now."""
+        self._release_current_window()
         self.show()

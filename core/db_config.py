@@ -104,6 +104,8 @@ _DEFAULTS = {
     "receipt_header_extra":   "",           # SHARED: extra centred lines under the business details
     "receipt_footer_extra":   "",           # SHARED: extra centred lines under the footer message
     "receipt_divider":        "-",          # SHARED: divider character
+    "checkout_print_receipt_default": "1",  # "1" = the Print receipt box at checkout starts ticked; "0" = starts unticked
+    "cashier_can_skip_receipt": "1",        # "1" = a cashier may tick/untick it for a sale; "0" = it stays at the shop default for cashiers (supervisors and managers can always change it)
     "cash_drawer_kick_when": "before",     # "before" = open the drawer first, then print the receipt; "after" = open it once the receipt has printed
     "cash_drawer_kick_on_cash_sale": "0",  # "1" = send the cash-drawer-open pulse after a cash/split-tender sale. Sent as its own short raw job regardless of print mode — works with raw or raster receipts, as long as the drawer is wired through the receipt printer
 

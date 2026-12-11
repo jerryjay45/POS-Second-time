@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QFrame, QMessageBox,
 )
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui  import QDoubleValidator
+from PyQt6.QtGui  import QDoubleValidator, QKeySequence, QShortcut
 from utils.currency import format_currency
 
 from ui.shared.theme import (
@@ -224,6 +224,22 @@ class CheckoutDialog(QDialog):
         )
         cfl.addWidget(self._change_lbl); cfl.addStretch(); cfl.addWidget(self._change_val)
         bl.addWidget(self._change_frame)
+
+        # Print receipt: starts at the cashier's / shop's default for every sale. Ctrl+P ticks and
+        # unticks it from the keyboard (a letter key would just type into the amount box).
+        from core.cashier_prefs import checkout_receipt_state
+        from ui.shared.checkbox import make_checkbox
+        start_on, can_change = checkout_receipt_state(self.user)
+        self.print_receipt_cb = make_checkbox("Print receipt", start_on, font_size=13)
+        if can_change:
+            self.print_receipt_cb.setToolTip("Ctrl+P ticks or unticks this")
+            self.print_receipt_cb.setText("Print receipt   (Ctrl+P)")
+            QShortcut(QKeySequence("Ctrl+P"), self).activated.connect(self.print_receipt_cb.toggle)
+        else:
+            self.print_receipt_cb.setEnabled(False)
+            self.print_receipt_cb.setToolTip("Set by your supervisor")
+        self.print_receipt_cb.setFocusPolicy(Qt.FocusPolicy.NoFocus)   # Enter must still confirm payment
+        bl.addWidget(self.print_receipt_cb)
 
         # Buttons
         btn_row = QHBoxLayout(); btn_row.setSpacing(10)
@@ -485,7 +501,7 @@ class CheckoutDialog(QDialog):
         # Auto-print receipt (raw mode prints in the background)
         try:
             from utils.print_manager import print_receipt
-            print_receipt(receipt, parent=self)
+            print_receipt(receipt, parent=self, print_it=self.print_receipt_cb.isChecked())
         except Exception as e:
             print(f"[Print] Receipt print skipped: {e}")
 

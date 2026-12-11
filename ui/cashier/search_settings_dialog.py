@@ -13,7 +13,8 @@ from ui.shared.theme import AMBER, AMBER_DARK, DARK, DARK_CARD, WHITE, BORDER, M
 class SearchSettingsDialog(QDialog):
     """After accept, values() holds the choices."""
 
-    def __init__(self, prefs: dict, cashier_name: str, parent=None):
+    def __init__(self, prefs: dict, cashier_name: str, parent=None, receipt_locked: bool = False,
+                 shop_prints: bool = True):
         super().__init__(parent)
         self.setWindowTitle("Cashier Settings")
         self.setModal(True)
@@ -42,7 +43,7 @@ class SearchSettingsDialog(QDialog):
         lay.setContentsMargins(20, 18, 20, 18)
         lay.setSpacing(8)
 
-        title = QLabel(f"Search settings for {cashier_name}")
+        title = QLabel(f"Settings for {cashier_name}")
         title.setStyleSheet("font-size:14px;font-weight:700;")
         lay.addWidget(title)
 
@@ -58,6 +59,21 @@ class SearchSettingsDialog(QDialog):
 
         self.after_group.buttonClicked.connect(self._sync)
         self._sync()
+
+        # The Print receipt box at checkout: what it starts as for this cashier. Locked (and shown
+        # greyed out) when the shop has turned the permission off for cashiers.
+        lay.addSpacing(6)
+        lay.addWidget(QLabel("At checkout, the Print receipt box starts:"))
+        shop_word = "ticked" if shop_prints else "unticked"
+        self.receipt_group, self._receipt_btns = self._choices(
+            lay, [("default", f"Shop setting ({shop_word})"), ("on", "Ticked"), ("off", "Unticked")],
+            prefs.get("print_receipt", "default"))
+        if receipt_locked:
+            for btn in self._receipt_btns:
+                btn.setEnabled(False)
+            note = QLabel("Your supervisor has set this for everyone.")
+            note.setStyleSheet(f"color:{MUTED};font-size:11px;")
+            lay.addWidget(note)
 
         row = QHBoxLayout()
         row.addStretch()
@@ -96,5 +112,8 @@ class SearchSettingsDialog(QDialog):
             btn.setEnabled(returning)
 
     def values(self) -> dict:
-        return {"after_add": self.after_group.checkedButton().property("value"),
-                "return_mode": self.return_group.checkedButton().property("value")}
+        out = {"after_add": self.after_group.checkedButton().property("value"),
+               "return_mode": self.return_group.checkedButton().property("value")}
+        if self._receipt_btns[0].isEnabled():            # a locked cashier's choice is never saved
+            out["print_receipt"] = self.receipt_group.checkedButton().property("value")
+        return out
