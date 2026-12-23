@@ -16,6 +16,7 @@ The panels only collect input and show a live preview. The rules and the databas
 core/case_pricing.py and core/db_products.save_product, which check everything again on save.
 """
 from PyQt6.QtCore import Qt, pyqtSignal
+from ui.shared.qty_spinbox import QtySpinBox
 from PyQt6.QtWidgets import (
     QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QComboBox, QSpinBox, QDoubleSpinBox, QDialog,
@@ -207,7 +208,7 @@ class AddSinglePanel(QFrame):
         row = QHBoxLayout(); row.setSpacing(12)
         col = QVBoxLayout(); col.setSpacing(3)
         col.addWidget(_label("Units in this case"))
-        self.units = QSpinBox(); self.units.setRange(1, cp.MAX_UNITS); self.units.setValue(24)
+        self.units = QtySpinBox(maximum=cp.MAX_UNITS, value=24)
         self.units.setFixedHeight(32); self.units.setStyleSheet(_INPUT)
         col.addWidget(self.units)
         row.addLayout(col, stretch=1)
@@ -317,7 +318,7 @@ class AddCasePanel(QFrame):
         row = QHBoxLayout(); row.setSpacing(12)
         col = QVBoxLayout(); col.setSpacing(3)
         col.addWidget(_label("Units per case"))
-        self.units = QSpinBox(); self.units.setRange(1, cp.MAX_UNITS); self.units.setValue(24)
+        self.units = QtySpinBox(maximum=cp.MAX_UNITS, value=24)
         self.units.setFixedHeight(32); self.units.setStyleSheet(_INPUT)
         col.addWidget(self.units)
         row.addLayout(col, stretch=1)

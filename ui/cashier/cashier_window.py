@@ -8,7 +8,8 @@ Layout:
 """
 
 from ui.shared.qty_spinbox import QtySpinBox
-from utils.quantity import clean_qty, fmt_qty
+from utils.quantity import clean_qty, fmt_qty, qty_unit
+from ui.cashier.weight_dialog import WeightDialog
 from html import escape
 
 from PyQt6.QtWidgets import (  # cashier_window
@@ -839,6 +840,8 @@ class CashierWindow(BaseWindow):
             text += (f'&nbsp;&nbsp;<span style="background-color:{colour};color:white;'
                      f'font-weight:bold;">&nbsp;{p["pack_label"]}&nbsp;</span>')
         text += f'&nbsp;&nbsp;—&nbsp;&nbsp;{escape(format_currency(p["effective_selling_price"]))}'
+        if p.get("sold_by") and not p["is_case"]:
+            text += f"/{p['sold_by']}"
         text += "&nbsp;&nbsp;[GCT]" if p["gct_applicable"] else "&nbsp;&nbsp;[No GCT]"
         if show_stock:
             text += f"&nbsp;&nbsp;·&nbsp;&nbsp;Stock: {stock_words(p)}"
@@ -886,6 +889,23 @@ class CashierWindow(BaseWindow):
             self._add_to_cart(p, self.qty_spinbox.value())
             self.qty_spinbox.setValue(1)
 
+    def _ask_weight(self, name, price, unit, gct_applicable, weight=None, confirm="Add"):
+        """The weight typed by the cashier, in the product's unit, or None if they cancelled."""
+        dlg = WeightDialog(name, price, unit, self._gct_rate if gct_applicable else 0.0,
+                           weight, self, confirm)
+        return dlg.weight if dlg.exec() else None
+
+    def _reweigh(self, row: int):
+        """Correct the total weight on a weighed line."""
+        if not (0 <= row < len(self.cart)): return
+        item = self.cart[row]
+        w = self._ask_weight(item["name"], item["price"], item["sold_by"], item["gct_applicable"],
+                             item["qty"], confirm="Update")
+        if w is None: return
+        item["qty"] = w
+        self._apply_discount(item)
+        self._refresh_table(); self._update_totals()
+
     def _add_to_cart(self, product: dict, qty: int | float = 1):
         qty   = clean_qty(qty)
         pid   = product["id"]
@@ -895,6 +915,15 @@ class CashierWindow(BaseWindow):
         price = product["effective_selling_price"]
         gct   = round(price * self._gct_rate, 2) if product["gct_applicable"] else 0.0
         cost  = product.get("effective_cost", 0.0)
+
+        # Weighed goods: ask for the weight. A case is sold whole, so it isn't asked.
+        unit = None if product["is_case"] else product.get("sold_by")
+        if unit:
+            # a number typed in the Qty box pre-fills the weight (1 is just the box's resting value)
+            qty = self._ask_weight(product["name"], price, unit, product["gct_applicable"],
+                                   None if qty == 1 else qty)
+            if qty is None:
+                return
 
         # Merge if already in cart
         for item in self.cart:
@@ -909,6 +938,7 @@ class CashierWindow(BaseWindow):
             "id":               pid,
             "name":             product["name"],
             "qty":              qty,
+            "sold_by":          unit,
             "price":            price,
             "cost":             cost,
             "gct":              gct,
@@ -972,6 +1002,9 @@ class CashierWindow(BaseWindow):
         if row >= len(self.cart):
             return
         item = self.cart[row]
+        if item.get("sold_by"):
+            self._reweigh(row)
+            return
         editor = QtySpinBox(self.cart_table, value=item["qty"])
         editor.setStyleSheet(f"""
             QDoubleSpinBox {{
@@ -1185,7 +1218,18 @@ class CashierWindow(BaseWindow):
             self.cart_table.setItem(row, 0, cell(line_name(item)))
 
             # A box only if cashiers may edit quantities here; otherwise just the number.
-            if self._allow_qty_edit:
+            unit = item.get("sold_by")
+            self.cart_table.removeCellWidget(row, 1)     # rows are reused: drop the last one's control
+            self.cart_table.setItem(row, 1, None)
+            if unit and self._allow_qty_edit:
+                weigh = QPushButton(qty_unit(item["qty"], unit))
+                weigh.setToolTip("Change the weight")
+                weigh.setCursor(Qt.CursorShape.PointingHandCursor)
+                weigh.setStyleSheet(f"QPushButton{{background:transparent;color:{DARK_CARD};border:none;"
+                                    f"font-size:12px;font-weight:600;padding:0;text-decoration:underline;}}")
+                weigh.clicked.connect(lambda _, r=row: self._reweigh(r))
+                self.cart_table.setCellWidget(row, 1, weigh)
+            elif self._allow_qty_edit:
                 qty_spin = QtySpinBox(value=item["qty"])       # whole numbers or decimals
                 # Explicit fixed height, comfortably inside the 38px row height
                 # set via setRowHeight() below. Left unset, a QSpinBox's natural
@@ -1211,9 +1255,10 @@ class CashierWindow(BaseWindow):
                 qty_spin.valueChanged.connect(lambda val, r=row: self._update_qty(r, val))
                 self.cart_table.setCellWidget(row, 1, qty_spin)
             else:
-                self.cart_table.setItem(row, 1, cell(fmt_qty(item["qty"]), DARK_CARD, C))
+                self.cart_table.setItem(row, 1, cell(qty_unit(item["qty"], unit), DARK_CARD, C))
 
-            self.cart_table.setItem(row, 2, cell(format_currency(item['price']), AMBER_TABLE_TEXT, C))
+            self.cart_table.setItem(row, 2, cell(
+                format_currency(item['price']) + (f"/{unit}" if unit else ""), AMBER_TABLE_TEXT, C))
             self.cart_table.setItem(row, 3, cell(
                 (f"-{format_currency(disc_t)}" if disc > 0 else "—"), dc, C
             ))

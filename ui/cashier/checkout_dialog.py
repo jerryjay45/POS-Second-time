@@ -446,6 +446,7 @@ class CheckoutDialog(QDialog):
                     "barcode":         ci.get("barcode", ""),
                     "product_name":    line_name(ci),
                     "quantity":        ci["qty"],
+                    "unit":            ci.get("sold_by"),
                     "unit_price":      ci["price"],
                     "discount_amount": ci.get("discount_applied", 0.0) * ci["qty"],
                     "gct_amount":      ci["gct"] * ci["qty"],

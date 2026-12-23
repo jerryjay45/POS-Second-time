@@ -33,7 +33,7 @@ from ui.shared.theme import (
 )
 from utils.currency import format_currency
 from core.db_products import (
-    get_product_by_id, add_product, update_product, delete_product,
+    get_product_by_id, get_group_members, add_product, update_product, delete_product,
     get_groups, get_variant_groups, get_variant_group_by_id, add_variant_group,
     update_alias_group, update_variant_group, adjust_variant_group_stock,
     get_discount_levels, cascade_single_cost_to_cases, adjust_stock,
@@ -102,7 +102,7 @@ class ProductDialog(QDialog):
                 return
             if isinstance(w, QLineEdit) and not w.isReadOnly():
                 return
-            if isinstance(w, (QComboBox, QAbstractSpinBox)):
+            if isinstance(w, (QComboBox, QAbstractSpinBox)) and w is not self.f_sold_by:   # rarely changed
                 return
 
     # ================================================================
@@ -233,6 +233,15 @@ class ProductDialog(QDialog):
         left_col.addWidget(_divider())
         left_col.addSpacing(2)
         left_col.addWidget(_section("Pricing"))
+
+        left_col.addWidget(self._flabel("Sold by"))
+        self.f_sold_by = QComboBox(); self.f_sold_by.setFixedHeight(34)
+        self.f_sold_by.setStyleSheet(self._combo_style())
+        for text, unit in (("Each", None), ("Weight: lb", "lb"), ("Weight: kg", "kg")):
+            self.f_sold_by.addItem(text, unit)
+        self.f_sold_by.setToolTip("Weighed products are priced, costed and stocked per lb or kg")
+        self.f_sold_by.currentIndexChanged.connect(self._on_sold_by_changed)
+        left_col.addWidget(self.f_sold_by)
 
         self.f_cost = self._field("Cost", "0.00")
         self.f_cost[1].setValidator(QDoubleValidator(0, 999999, 2))
@@ -380,7 +389,7 @@ class ProductDialog(QDialog):
         self.f_case_cost_hint.setStyleSheet(f"color:{MUTED};font-size:10px;")
         m1_left.addWidget(self.f_case_cost_hint)
         m1_left.addWidget(self._flabel("Units per Case"))
-        self.f_case_qty = QSpinBox(); self.f_case_qty.setMinimum(1); self.f_case_qty.setMaximum(9999)
+        self.f_case_qty = QtySpinBox(maximum=9999)
         self.f_case_qty.setStyleSheet(self._input_style())
         self.f_case_qty.valueChanged.connect(self._on_case_parent_changed)
         m1_left.addWidget(self.f_case_qty)
@@ -461,7 +470,7 @@ class ProductDialog(QDialog):
         self.case_grp_info_lbl.setWordWrap(True)
         m2_left.addWidget(self.case_grp_info_lbl)
         m2_left.addWidget(self._flabel("Units per Case (for this product)"))
-        self.f_case_qty2 = QSpinBox(); self.f_case_qty2.setMinimum(1); self.f_case_qty2.setMaximum(9999)
+        self.f_case_qty2 = QtySpinBox(maximum=9999)
         self.f_case_qty2.setStyleSheet(self._input_style())
         self.f_case_qty2.valueChanged.connect(self._on_case_variant_group_changed)
         m2_left.addWidget(self.f_case_qty2)
@@ -602,6 +611,8 @@ class ProductDialog(QDialog):
         self.case_mode_linked.setChecked(True)
         self.case_mode_variant.setChecked(False)  # no auto-exclusivity now that these are checkboxes, not radios
         self.f_case_qty2.setValue(1)
+        self.f_sold_by.setEnabled(True)
+        self.f_sold_by.setCurrentIndex(0)
         self.pool_restock_qty.setValue(1)
         self.pool_restock_feedback.setText("")
         self.case_grp_info_lbl.setText("")
@@ -622,6 +633,7 @@ class ProductDialog(QDialog):
         self.f_cost[1].setText(str(p["effective_cost"]))
         self.f_price.setText(f"{format_currency(p['effective_selling_price'])}")
         self.t_gct.setChecked(bool(p["gct_applicable"]))
+        self.f_sold_by.setCurrentIndex(max(0, self.f_sold_by.findData(p.get("sold_by"))))
         self.t_case.setChecked(bool(p["is_case"]) and p.get("case_master") != "case")
         if p["is_case"] and p.get("case_master") != "case":
             is_variant_mode = bool(p.get("case_variant_group_id"))
@@ -715,7 +727,7 @@ class ProductDialog(QDialog):
                 cb.setEnabled(False)
             self.f_alias_group.setEnabled(False); self.f_variant_group.setEnabled(False)
         elif role == "single_master":
-            cases = "; ".join(f"{c['name']} ×{c['case_qty']}" for c in info["cases"])
+            cases = "; ".join(f"{c['name']} ×{c['case_qty']:g}{' ' + p['sold_by'] if p.get('sold_by') else ''}" for c in info["cases"])
             self.pack_note.setText(f"Cases of this single: {cases}. Their prices follow it.")
             self.pack_note.setVisible(True)
             self.addcase_panel.show_existing(info["cases"])
@@ -809,6 +821,7 @@ class ProductDialog(QDialog):
 
         kwargs = dict(
             barcode=barcode, name=name,
+            sold_by=self.f_sold_by.currentData(),
             cost=cost, selling_price=selling_price,
             group_id=group_id,
             alias_group_id=alias_group_id,
@@ -1112,7 +1125,8 @@ class ProductDialog(QDialog):
         self.made_of.model().item(0).setEnabled(self.t_add_single.isEnabled())   # a linked case can't be re-made
         self.t_add_case.setVisible(not is_case)
         self.group_box.setVisible(not is_case)
-        self.f_cost[0].setText("Cost of the whole case" if is_case else "Cost")
+        unit = self.f_sold_by.currentData()
+        self.f_cost[0].setText("Cost of the whole case" if is_case else f"Cost per {unit}" if unit else "Cost")
 
     def _current_cost_price(self) -> tuple[float, float]:
         try:
@@ -1203,6 +1217,22 @@ class ProductDialog(QDialog):
 
     # ── Mode 1 helpers ────────────────────────────────────────────────────────
 
+    def _on_sold_by_changed(self, *_):
+        """Show the unit beside the cost and the size of a case."""
+        unit = self.f_sold_by.currentData()
+        if not self._is_case_type():
+            self.f_cost[0].setText(f"Cost per {unit}" if unit else "Cost")
+        else:
+            self.f_cost[0].setText("Cost of the whole case")
+        for box in (self.f_case_qty, self.f_case_qty2, self.single_panel.units, self.addcase_panel.units):
+            box.setSuffix(f" {unit}" if unit else "")
+
+    def _follow_unit(self, unit, locked: bool):
+        """A case is measured the way what it's made of is."""
+        if locked:
+            self.f_sold_by.setCurrentIndex(max(0, self.f_sold_by.findData(unit)))
+        self.f_sold_by.setEnabled(not locked)
+
     def _populate_case_parents(self, select_id: int = None):
         self.f_case_parent.exclude_id(self._editing_product_id)
         self.f_case_parent.set_value(select_id)
@@ -1217,6 +1247,9 @@ class ProductDialog(QDialog):
     def _on_case_parent_changed(self):
         parent_id = self.f_case_parent.selected_id()
         qty = self.f_case_qty.value()
+        if self.t_case.isChecked() and not self._case_is_variant_mode():
+            linked = get_product_by_id(parent_id) if parent_id else None
+            self._follow_unit(linked["sold_by"] if linked else None, linked is not None)
         if parent_id is None:
             self.f_case_cost_hint.setText("Cost will be set manually from the Cost field above.")
             self.f_group.setEnabled(True)
@@ -1327,6 +1360,10 @@ class ProductDialog(QDialog):
             return
         g = get_variant_group_by_id(gid)
         if not g: return
+        if self._case_is_variant_mode():
+            members = get_group_members("variant", gid)
+            self._follow_unit(get_product_by_id(members[0]["id"])["sold_by"] if members else None,
+                              bool(members))
         qty = self.f_case_qty2.value() or 1
         v = self.case_rule2.values()
         try:

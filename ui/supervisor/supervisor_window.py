@@ -5,7 +5,7 @@ Adapted from prototype layout and functions with amber/dark theme.
 """
 
 from ui.shared.qty_spinbox import QtySpinBox
-from utils.quantity import clean_qty, fmt_qty
+from utils.quantity import clean_qty, fmt_qty, qty_unit
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFrame, QTabWidget, QTableWidget, QTableWidgetItem,
@@ -964,7 +964,7 @@ class SupervisorWindow(BaseWindow):
         R = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
         for r, it in enumerate(items):
             self.tx_items_table.setItem(r, 0, QTableWidgetItem(it["product_name"]))
-            qi = QTableWidgetItem(str(it["quantity"])); qi.setTextAlignment(Qt.AlignmentFlag.AlignCenter); self.tx_items_table.setItem(r, 1, qi)
+            qi = QTableWidgetItem(qty_unit(it["quantity"], it.get("unit"))); qi.setTextAlignment(Qt.AlignmentFlag.AlignCenter); self.tx_items_table.setItem(r, 1, qi)
             pi = QTableWidgetItem(f"{format_currency(it['unit_price'])}"); pi.setTextAlignment(R); self.tx_items_table.setItem(r, 2, pi)
             ti = QTableWidgetItem(f"{format_currency(it['line_total'])}"); ti.setForeground(QColor(GREEN)); ti.setTextAlignment(R); self.tx_items_table.setItem(r, 3, ti)
         self.tx_footer.setText(f"Subtotal: {format_currency(receipt['subtotal'])}  |  GCT: {format_currency(receipt['gct_amount'])}  |  <b>Total: {format_currency(receipt['total'])}</b>")
@@ -1206,7 +1206,7 @@ class SupervisorWindow(BaseWindow):
             remaining = get_remaining_refundable_qty(it["id"])
             self.vr_items_table.setRowHeight(r, 38)
             self.vr_items_table.setItem(r, 0, QTableWidgetItem(it["product_name"]))
-            sold = QTableWidgetItem(fmt_qty(it["quantity"])); sold.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            sold = QTableWidgetItem(qty_unit(it["quantity"], it.get("unit"))); sold.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.vr_items_table.setItem(r, 1, sold)
 
             # a sold quantity can be a decimal (3.5 kg), so a refund quantity can be too

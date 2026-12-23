@@ -135,6 +135,8 @@ def init_db():
         con.executescript(SCHEMA)
         if "paid_session_id" not in {r[1] for r in con.execute("PRAGMA table_info(refunds)")}:
             con.execute("ALTER TABLE refunds ADD COLUMN paid_session_id INTEGER DEFAULT NULL")
+        if "unit" not in {r[1] for r in con.execute("PRAGMA table_info(receipt_items)")}:
+            con.execute("ALTER TABLE receipt_items ADD COLUMN unit TEXT DEFAULT NULL")   # 'lb' / 'kg'
         con.execute("CREATE INDEX IF NOT EXISTS idx_refunds_paid_session ON refunds(paid_session_id)")
         con.commit()
 
@@ -204,12 +206,12 @@ def save_receipt(
         con.executemany(
             """INSERT INTO receipt_items
                (receipt_id, product_id, barcode, product_name,
-                quantity, unit_price, discount_amount, gct_amount, line_total)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
+                quantity, unit_price, discount_amount, gct_amount, line_total, unit)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
             [(receipt_id,
               it["product_id"], it["barcode"], it["product_name"],
               it["quantity"], it["unit_price"], it["discount_amount"],
-              it["gct_amount"], it["line_total"])
+              it["gct_amount"], it["line_total"], it.get("unit"))
              for it in items]
         )
         con.commit()

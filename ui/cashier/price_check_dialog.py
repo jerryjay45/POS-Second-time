@@ -262,7 +262,8 @@ class PriceCheckDialog(QDialog):
         self.result_name.setText(product["name"])
 
         price = product["effective_selling_price"]
-        self.result_price.setText(format_currency(price))
+        per = f" / {product['sold_by']}" if product.get("sold_by") and not product["is_case"] else ""
+        self.result_price.setText(format_currency(price) + per)
 
         # GCT info
         if product.get("gct_applicable"):

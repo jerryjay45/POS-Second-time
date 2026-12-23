@@ -51,12 +51,14 @@ def unit_cost(x: float) -> float:
 
 # ── validation ────────────────────────────────────────────────────────────
 
-def check_units(units) -> int:
+def check_units(units) -> int | float:
+    """Pieces in a case, or the weight of a weighed case (18.5 kg)."""
     try:
-        n = int(units)
+        n = round(float(units), 3)
+        n = int(n) if n == int(n) else n
     except (TypeError, ValueError):
         raise ValueError(f"Units per case must be between 1 and {MAX_UNITS}.")
-    if not 1 <= n <= MAX_UNITS:
+    if not 0 < n <= MAX_UNITS:
         raise ValueError(f"Units per case must be between 1 and {MAX_UNITS}.")
     return n
 

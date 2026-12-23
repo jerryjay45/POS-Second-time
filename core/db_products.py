@@ -34,11 +34,12 @@ Design notes
   See cascade_alias_group_to_cases().
 """
 
+import math
 import sqlite3
 import threading
 from contextlib import contextmanager
 from config import DB_PRODUCTS
-from utils.quantity import clean_qty
+from utils.quantity import fmt_qty, clean_qty
 
 _local = threading.local()
 
@@ -284,11 +285,53 @@ def _ensure_packaging_columns(con):
             con.execute(f"ALTER TABLE products ADD COLUMN {name} {ddl}")
 
 
+# "Sold by": NULL = each, 'lb' or 'kg'. A single, its cases and everyone in its alias or variant group
+# are measured in the same unit; these triggers keep that true whichever screen makes the change.
+_ADOPT_UNIT = """
+    UPDATE products SET sold_by = CASE
+        WHEN NEW.case_product_id IS NOT NULL THEN
+            (SELECT sold_by FROM products WHERE id = NEW.case_product_id)
+        WHEN NEW.case_variant_group_id IS NOT NULL THEN
+            (SELECT sold_by FROM products WHERE variant_group_id = NEW.case_variant_group_id LIMIT 1)
+        WHEN EXISTS (SELECT 1 FROM products WHERE id != NEW.id AND variant_group_id = NEW.variant_group_id) THEN
+            (SELECT sold_by FROM products WHERE id != NEW.id AND variant_group_id = NEW.variant_group_id LIMIT 1)
+        WHEN EXISTS (SELECT 1 FROM products WHERE id != NEW.id AND alias_group_id = NEW.alias_group_id) THEN
+            (SELECT sold_by FROM products WHERE id != NEW.id AND alias_group_id = NEW.alias_group_id LIMIT 1)
+        ELSE NEW.sold_by END
+    WHERE id = NEW.id;
+"""
+_LINKS = ("alias_group_id", "variant_group_id", "case_product_id", "case_variant_group_id")
+_UNIT_TRIGGERS = f"""
+CREATE TRIGGER IF NOT EXISTS unit_on_insert AFTER INSERT ON products
+BEGIN {_ADOPT_UNIT} END;
+
+CREATE TRIGGER IF NOT EXISTS unit_on_link AFTER UPDATE OF {", ".join(_LINKS)} ON products
+WHEN {" OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in _LINKS)}
+BEGIN {_ADOPT_UNIT} END;
+
+CREATE TRIGGER IF NOT EXISTS unit_on_change AFTER UPDATE OF sold_by ON products
+WHEN OLD.sold_by IS NOT NEW.sold_by
+BEGIN
+    UPDATE products SET sold_by = NEW.sold_by
+     WHERE variant_group_id = NEW.variant_group_id OR alias_group_id = NEW.alias_group_id
+        OR case_variant_group_id = NEW.variant_group_id
+        OR (NEW.is_case = 1 AND NEW.case_master = 'case'
+            AND (id = NEW.case_product_id OR case_product_id = NEW.case_product_id));
+    UPDATE products SET sold_by = NEW.sold_by
+     WHERE case_product_id IN (SELECT id FROM products WHERE id = NEW.id
+              OR variant_group_id = NEW.variant_group_id OR alias_group_id = NEW.alias_group_id);
+END;
+"""
+
+
 def init_db():
     """Create all tables (idempotent)."""
     with _conn() as con:
         con.executescript(SCHEMA)
         _ensure_packaging_columns(con)
+        if "sold_by" not in {r[1] for r in con.execute("PRAGMA table_info(products)")}:
+            con.execute("ALTER TABLE products ADD COLUMN sold_by TEXT DEFAULT NULL")
+        con.executescript(_UNIT_TRIGGERS)
         con.commit()
         _setup_fts(con)
 
@@ -884,6 +927,13 @@ def save_item_group(kind: str, group_id: int | None, name: str, cost: float, sel
                         f"WHERE id IN ({marks})", remove_ids)
             out["removed"] = len(remove_ids)
 
+        units = {r[0] for r in con.execute(f"SELECT sold_by FROM products WHERE {col} = ?", (group_id,))}
+        for pid in add_ids:
+            units |= {r[0] for r in con.execute("SELECT sold_by FROM products WHERE id = ?", (pid,))}
+        if len(units) > 1:
+            names = ", ".join(sorted(u or "each" for u in units))
+            raise ValueError(f"A group's products must all be sold the same way. These are sold by: {names}.")
+
         # ── put products in ──
         for pid in add_ids:
             p = con.execute("SELECT * FROM products WHERE id = ?", (pid,)).fetchone()
@@ -1139,7 +1189,8 @@ def describe_packs(products: list[dict]):
             p["family"] = None
             if p["is_case"]:
                 qty = p["case_qty"]
-                p["pack_label"] = f"CASE x{qty}" if qty else "CASE"
+                size = f"{fmt_qty(qty)} {p['sold_by']}" if qty and p.get("sold_by") else f"x{fmt_qty(qty)}"
+                p["pack_label"] = f"CASE {size}" if qty else "CASE"
                 pool = None
                 if p["case_variant_group_id"]:
                     p["family"] = ("group", p["case_variant_group_id"])
@@ -1152,7 +1203,8 @@ def describe_packs(products: list[dict]):
                         "LEFT JOIN variant_groups vg ON vg.id = s.variant_group_id "
                         "WHERE s.id = ?", (p["case_product_id"],)).fetchone()
                 if pool:
-                    p["sell_stock"] = int(pool["stock"] // (qty or 1))   # < 0: oversold
+                    # rounded first, so float dust can't lose a whole case; < 0: oversold
+                    p["sell_stock"] = math.floor(round(pool["stock"] / (qty or 1), 6))
                 continue
             p["pack_label"] = ""
             if con.execute("SELECT 1 FROM products WHERE is_case = 1 AND case_product_id = ? LIMIT 1",
@@ -1176,6 +1228,9 @@ def stock_words(p: dict) -> str:
     """Stock as the cashier reads it. Needs describe_packs() first. An oversold case
     just says so: a negative number of whole cases would mislead."""
     n = p["sell_stock"]
+    if p.get("sold_by") and not p["is_case"]:
+        unit = f"{fmt_qty(n)} {p['sold_by']}"
+        return f"{unit} (oversold)" if n < 0 else unit
     if p["is_case"]:
         return "oversold" if n < 0 else f"{n} case{'' if n == 1 else 's'}"
     return f"{n} (oversold)" if n < 0 else str(n)
@@ -1211,7 +1266,7 @@ def add_product(barcode: str, name: str, cost: float, selling_price: float,
                 stock: int = 0,
                 case_price_mode: str = None, pack_discount_pct: float = None,
                 case_master: str = None, single_price_mode: str = None,
-                single_premium_pct: float = None) -> int:
+                single_premium_pct: float = None, sold_by: str = None) -> int:
     with _conn() as con:
         cur = con.execute(
             """INSERT INTO products
@@ -1222,8 +1277,8 @@ def add_product(barcode: str, name: str, cost: float, selling_price: float,
                 inline_discount1_qty, inline_discount1_pct,
                 inline_discount2_qty, inline_discount2_pct,
                 stock, case_price_mode, pack_discount_pct, case_master,
-                single_price_mode, single_premium_pct)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                single_price_mode, single_premium_pct, sold_by)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (barcode.strip().upper(), name.strip().upper(),
              cost, selling_price, group_id,
              alias_group_id, variant_group_id,
@@ -1232,7 +1287,7 @@ def add_product(barcode: str, name: str, cost: float, selling_price: float,
              inline_discount1_qty, inline_discount1_pct,
              inline_discount2_qty, inline_discount2_pct,
              stock, case_price_mode, pack_discount_pct, case_master,
-             single_price_mode, single_premium_pct)
+             single_price_mode, single_premium_pct, sold_by)
         )
         con.commit()
         return cur.lastrowid
@@ -1390,6 +1445,20 @@ def _friendly(e: Exception, *barcodes) -> Exception:
     if isinstance(e, sqlite3.IntegrityError) and "barcode" in str(e):
         return ValueError("That barcode is already used by another product.")
     return e
+
+
+def _check_same_unit(con, product_id, before, fields: dict) -> None:
+    """A product joining a group has to be measured the way the group already is."""
+    unit = fields.get("sold_by", before["sold_by"] if before else None)
+    for col, table in _GROUP_KINDS.values():
+        gid = fields.get(col)
+        if not gid or (before and before[col] == gid):
+            continue
+        other = con.execute(f"SELECT sold_by FROM products WHERE {col} = ? AND id IS NOT ? LIMIT 1",
+                            (gid, product_id)).fetchone()
+        if other and other["sold_by"] != unit:
+            raise ValueError(f"That group is sold by {other['sold_by'] or 'each'}. "
+                             "Set \"Sold by\" to match before adding this product.")
 
 
 def _insert_row(con, cols: dict) -> int:
@@ -1659,6 +1728,8 @@ def save_product(product_id: int | None, fields: dict, packaging: dict | None = 
                 raise ValueError(f"{before['name']} follows the case {follows['name']}, so it can't be put in "
                                  "an alias or variant group.")
 
+        _check_same_unit(con, product_id, before, fields)
+
         # ── the product itself ──
         if product_id is None:
             product_id = _insert_row(con, fields)
@@ -1679,6 +1750,7 @@ def save_product(product_id: int | None, fields: dict, packaging: dict | None = 
             single_id = _insert_row(con, {
                 "barcode": sbar, "name": sname, "cost": single_cost, "selling_price": single_price,
                 "group_id": now["group_id"], "gct_applicable": now["gct_applicable"], "stock": moved,
+                "sold_by": now["sold_by"],
             })
             con.execute("UPDATE products SET case_product_id = ?, stock = 0 WHERE id = ?", (single_id, product_id))
             if before and (before["stock"] or 0) != 0:
@@ -1743,6 +1815,11 @@ def save_product(product_id: int | None, fields: dict, packaging: dict | None = 
             if before is not None and changed and not now["alias_group_id"] and not now["variant_group_id"]:
                 out["cases"] = _cascade_single_in(con, product_id)
 
+        # pieces come in whole cases; only weighed goods can have 18.5 to a case
+        for cid in (product_id, out.get("created_id")):
+            if cid and con.execute("SELECT 1 FROM products WHERE id = ? AND is_case = 1 AND sold_by IS NULL "
+                                  "AND case_qty != CAST(case_qty AS INTEGER)", (cid,)).fetchone():
+                raise ValueError("Units per case must be a whole number unless the item is sold by lb or kg.")
         con.commit()
     return out
 
