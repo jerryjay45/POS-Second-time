@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.makedirs(os.path.join(_TMP, "data"), exist_ok=True)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from PyQt6.QtWidgets import QApplication                                   # noqa: E402
+from PyQt6.QtWidgets import QApplication, QMessageBox                                # noqa: E402
 _app = QApplication.instance() or QApplication([])
 
 from core import init_all_databases                                        # noqa: E402
@@ -148,6 +148,16 @@ class Slip(unittest.TestCase):
             "unit_price": 250.0, "discount_amount": 0.0, "gct_amount": 0.0, "line_total": 587.5}], 587.5, 0, 0, 587.5)
         self.assertEqual(r["items"][0]["unit"], "lb")
         self.assertEqual(_item_cells(r["items"][0], "$")[0], "2.35lb")
+
+
+class NoCost(unittest.TestCase):
+    def test_saving_keeps_the_price(self):
+        pid = P.add_product("NOCOST", "NO COST", 0.0, 80.0)
+        sup = U.get_user_by_id(U.add_user("Keep Sup", "keepsup", "pass1234", "supervisor"))
+        d = ProductDialog(sup, editing_id=pid)
+        with mock.patch.object(QMessageBox, "information"):
+            d._save()
+        self.assertEqual(_get(pid)["effective_selling_price"], 80.0)
 
 
 if __name__ == "__main__":

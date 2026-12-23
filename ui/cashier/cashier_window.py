@@ -346,7 +346,7 @@ class CashierWindow(BaseWindow):
         self.cart_table.setColumnCount(7)
         self.cart_table.setHorizontalHeaderLabels([
             "Product", "Qty", "Price", "Discount",
-            f"GCT ({self._gct_rate*100:.0f}%)", "Total", "Remove"
+            f"GCT ({self._gct_rate*100:.2f}%)", "Total", "Remove"
         ])
         hh = self.cart_table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
