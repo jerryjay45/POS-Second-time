@@ -126,6 +126,7 @@ class AtTheTill(unittest.TestCase):
         self.assertIsInstance(self.win.cart[0]["qty"], int, "a whole total is stored as a whole number")
 
     def test_the_cart_row_shows_and_edits_decimals(self):
+        self.win._allow_qty_edit = True          # the box is only there when cashiers may edit
         self._scan("2", self.code)
         spin = self.win.cart_table.cellWidget(0, 1)
         self.assertEqual(spin.text(), "2")

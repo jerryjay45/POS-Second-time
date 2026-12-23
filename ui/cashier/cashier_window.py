@@ -8,7 +8,7 @@ Layout:
 """
 
 from ui.shared.qty_spinbox import QtySpinBox
-from utils.quantity import clean_qty
+from utils.quantity import clean_qty, fmt_qty
 from html import escape
 
 from PyQt6.QtWidgets import (  # cashier_window
@@ -1184,31 +1184,34 @@ class CashierWindow(BaseWindow):
 
             self.cart_table.setItem(row, 0, cell(line_name(item)))
 
-            # Inline qty spinbox
-            qty_spin = QtySpinBox(value=item["qty"])       # whole numbers or decimals
-            # Explicit fixed height, comfortably inside the 38px row height
-            # set via setRowHeight() below. Left unset, a QSpinBox's natural
-            # sizeHint (which includes its up/down buttons) varies by
-            # platform/font metrics and can exceed the row height, clipping
-            # the widget's bottom edge — reported as values other than the
-            # initial "1" appearing cut off once the row is interacted with.
-            qty_spin.setFixedHeight(30)
-            qty_spin.setStyleSheet(f"""
-                QDoubleSpinBox{{background:transparent;color:{DARK_CARD};
-                border:none;font-size:12px;font-weight:600;padding:0;}}
-                QDoubleSpinBox:focus{{background:white;border:1px solid {AMBER};border-radius:4px;}}
-                QDoubleSpinBox::up-button,QDoubleSpinBox::down-button{{width:14px;height:14px;}}
-            """)
-            # Qt centers the spinbox widget within its cell fine on its own,
-            # but a QSpinBox defaults to left-aligned text — unlike every
-            # other numeric column here (Price/Discount/GCT/Total), which
-            # explicitly center their QTableWidgetItem text. Left alone, the
-            # qty digit sits shifted toward the left edge of an otherwise-
-            # centered box, out of step with the centered numbers on either
-            # side of it in the row.
-            qty_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            qty_spin.valueChanged.connect(lambda val, r=row: self._update_qty(r, val))
-            self.cart_table.setCellWidget(row, 1, qty_spin)
+            # A box only if cashiers may edit quantities here; otherwise just the number.
+            if self._allow_qty_edit:
+                qty_spin = QtySpinBox(value=item["qty"])       # whole numbers or decimals
+                # Explicit fixed height, comfortably inside the 38px row height
+                # set via setRowHeight() below. Left unset, a QSpinBox's natural
+                # sizeHint (which includes its up/down buttons) varies by
+                # platform/font metrics and can exceed the row height, clipping
+                # the widget's bottom edge — reported as values other than the
+                # initial "1" appearing cut off once the row is interacted with.
+                qty_spin.setFixedHeight(30)
+                qty_spin.setStyleSheet(f"""
+                    QDoubleSpinBox{{background:transparent;color:{DARK_CARD};
+                    border:none;font-size:12px;font-weight:600;padding:0;}}
+                    QDoubleSpinBox:focus{{background:white;border:1px solid {AMBER};border-radius:4px;}}
+                    QDoubleSpinBox::up-button,QDoubleSpinBox::down-button{{width:14px;height:14px;}}
+                """)
+                # Qt centers the spinbox widget within its cell fine on its own,
+                # but a QSpinBox defaults to left-aligned text — unlike every
+                # other numeric column here (Price/Discount/GCT/Total), which
+                # explicitly center their QTableWidgetItem text. Left alone, the
+                # qty digit sits shifted toward the left edge of an otherwise-
+                # centered box, out of step with the centered numbers on either
+                # side of it in the row.
+                qty_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                qty_spin.valueChanged.connect(lambda val, r=row: self._update_qty(r, val))
+                self.cart_table.setCellWidget(row, 1, qty_spin)
+            else:
+                self.cart_table.setItem(row, 1, cell(fmt_qty(item["qty"]), DARK_CARD, C))
 
             self.cart_table.setItem(row, 2, cell(format_currency(item['price']), AMBER_TABLE_TEXT, C))
             self.cart_table.setItem(row, 3, cell(
