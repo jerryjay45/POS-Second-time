@@ -70,6 +70,12 @@ changes it. With no float there is no prompt.
 - Refunds recorded before this change stay with the original sale's shift.
 - A void is allowed only while the sale's shift is open. After that, use a refund.
 
+## Office / safe refunds
+
+A refund can be paid from the office or safe instead of a shift. It changes no drawer and no
+shift's figures. Managers can always do it; supervisors when the manager turns it on in
+Cashier Permissions (off to start). Reports lists them by day with a total.
+
 ## How the figures are worked out
 
 For one shift:
@@ -103,7 +109,7 @@ Sales by group stays on the full report only.
 ## Calls I made that you have not confirmed
 
 1. A receipt with any refund cannot be voided; refund the rest instead.
-2. Any refund needs an open shift.
+2. Any refund needs an open shift, or is paid from the office / safe (see below).
 3. A cashier cannot edit the float, only confirm it or call a supervisor.
 4. Shops with cash drawer tracking off today start as float None, counted by Nobody.
 

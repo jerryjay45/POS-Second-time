@@ -138,6 +138,7 @@ _DEFAULTS = {
     # Cash drawer (Setup -> Cash Drawer). Off = nothing cash-related is recorded or shown.
     # "cash_drawer_count_by" (nobody / cashier / supervisor) is added by _upgrade_cash_drawer()
     "cash_drawer_enabled":   "0",          # old switch, only read once by the upgrade
+    "supervisor_office_refunds": "0",      # "1" = supervisors may refund from the office / safe (managers always may)
     "cash_drawer_float":     "0",          # standard float every new session starts with; 0 = no float
     "cash_drawer_count_enabled": "1",      # old switch, only read once by the upgrade
 }

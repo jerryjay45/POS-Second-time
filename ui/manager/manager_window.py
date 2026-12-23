@@ -448,6 +448,11 @@ class ManagerWindow(SupervisorWindow):
             "Supervisors and managers can always change it. A cash sale still opens the drawer "
             "when no receipt is printed.")
         pb.addLayout(g)
+        self.perm_office_refunds, g = self._toggle_block(
+            "Allow supervisors to refund from the office / safe",
+            "A refund paid from the office isn't taken out of any cashier's drawer. Managers can "
+            "always do it.")
+        pb.addLayout(g)
         lay.addWidget(box)
         page = self._settings_footer(scroll, fw, lay, "perm_feedback", "💾  Save Permissions", self._perm_save)
         self._perm_load(); self._perm_clean = self._perm_state()
@@ -768,6 +773,7 @@ class ManagerWindow(SupervisorWindow):
         self.perm_cart_qty_edit.setChecked(get_bool("allow_cart_qty_edit", False))
         self.perm_print_default.setChecked(get_bool("checkout_print_receipt_default", True))
         self.perm_cashier_skip.setChecked(get_bool("cashier_can_skip_receipt", True))
+        self.perm_office_refunds.setChecked(get_bool("supervisor_office_refunds", False))
 
     def _stk_load(self):
         from core.db_config import get_bool, get_int
@@ -806,7 +812,7 @@ class ManagerWindow(SupervisorWindow):
     def _perm_state(self):
         return (self.perm_require_remove_auth.isChecked(), self.perm_session_gate.isChecked(),
                 self.perm_cart_qty_edit.isChecked(), self.perm_print_default.isChecked(),
-                self.perm_cashier_skip.isChecked())
+                self.perm_cashier_skip.isChecked(), self.perm_office_refunds.isChecked())
 
     def _stk_state(self):
         return (self.perm_stock_tracking.isChecked(), self.perm_low_stock.isChecked(),
@@ -916,7 +922,8 @@ class ManagerWindow(SupervisorWindow):
                       "session_gate":        "1" if self.perm_session_gate.isChecked() else "0",
                       "allow_cart_qty_edit": "1" if self.perm_cart_qty_edit.isChecked() else "0",
                       "checkout_print_receipt_default": "1" if self.perm_print_default.isChecked() else "0",
-                      "cashier_can_skip_receipt": "1" if self.perm_cashier_skip.isChecked() else "0"})
+                      "cashier_can_skip_receipt": "1" if self.perm_cashier_skip.isChecked() else "0",
+                      "supervisor_office_refunds": "1" if self.perm_office_refunds.isChecked() else "0"})
             self._perm_clean = self._perm_state()
             self._flash("perm_feedback", "✓  Permissions saved.")
         except Exception as e:

@@ -392,9 +392,24 @@ def _insert_refund(con, receipt_id: int, user_id: int, refund_type: str,
 
 # ── Void / Refund / Exchange ────────────────────────────────────────────────
 
-def _require_open_session(session_id: int | None) -> None:
-    """A refund can only be paid by a shift that is still open."""
+OFFICE_PAID = 0   # paid_session_id of a refund paid from the office / safe: no shift's drawer
+
+
+def may_refund_from_office(user_id: int) -> bool:
+    """Managers always; supervisors when Setup -> Cashier Permissions allows it."""
+    from core.db_config import get_bool
+    from core.db_users import get_user_by_id
+    role = (get_user_by_id(user_id) or {}).get("role")
+    return role == "manager" or (role == "supervisor" and get_bool("supervisor_office_refunds", False))
+
+
+def _check_payer(session_id: int | None, user_id: int) -> None:
+    """A refund is paid by a shift that is still open, or by the office."""
     if session_id is None:
+        return
+    if session_id == OFFICE_PAID:
+        if not may_refund_from_office(user_id):
+            raise PermissionError("Only a manager can refund from the office / safe.")
         return
     from core.db_users import get_session_by_id
     s = get_session_by_id(session_id)
@@ -447,7 +462,7 @@ def refund_receipt(receipt_id: int, user_id: int, reason: str,
     """
     if not items:
         return False
-    _require_open_session(paid_session_id)
+    _check_payer(paid_session_id, user_id)
     with _conn() as con:
         row = con.execute(
             "SELECT id, status FROM receipts WHERE id = ?", (receipt_id,)
@@ -487,7 +502,7 @@ def exchange_receipt(receipt_id: int, user_id: int, reason: str,
     """
     if not items:
         return False
-    _require_open_session(paid_session_id)
+    _check_payer(paid_session_id, user_id)
     with _conn() as con:
         row = con.execute(
             "SELECT id FROM receipts WHERE id=? AND status='completed'", (receipt_id,)
@@ -642,17 +657,30 @@ def session_refunds(session_id: int) -> list[dict]:
                ORDER BY rf.id""",
             (session_id, session_id)
         ).fetchall()
-    out = []
-    for row in map(dict, rows):
-        # cash sale: all cash. split sale: in the proportion it was paid. card sale: none.
-        if row["payment_method"] == "cash":
-            row["cash"] = row["amount"]
-        elif row["payment_method"] == "split" and row["total"] > 0:
-            row["cash"] = row["amount"] * (row["total"] - (row["card_amount"] or 0)) / row["total"]
-        else:
-            row["cash"] = 0.0
-        out.append(row)
-    return out
+    return [dict(r, cash=_cash_part(r)) for r in map(dict, rows)]
+
+
+def _cash_part(row: dict) -> float:
+    """Cash sale: all cash. Split sale: in the proportion it was paid. Card sale: none."""
+    if row["payment_method"] == "cash":
+        return row["amount"]
+    if row["payment_method"] == "split" and row["total"] > 0:
+        return row["amount"] * (row["total"] - (row["card_amount"] or 0)) / row["total"]
+    return 0.0
+
+
+def office_refunds(day: str = None) -> list[dict]:
+    """Refunds paid from the office / safe, oldest first; `day` is YYYY-MM-DD (None = all)."""
+    with _conn() as con:
+        rows = con.execute(
+            """SELECT rf.id, r.receipt_number, rf.amount, rf.reason, rf.created_at, rf.user_id,
+                      r.payment_method, r.total, r.card_amount
+               FROM refunds rf JOIN receipts r ON r.id = rf.receipt_id
+               WHERE rf.paid_session_id = ? AND rf.refund_type IN ('partial', 'full')
+                 AND (? IS NULL OR date(rf.created_at) = ?)
+               ORDER BY rf.id""",
+            (OFFICE_PAID, day, day)).fetchall()
+    return [dict(r, cash=_cash_part(r)) for r in map(dict, rows)]
 
 
 def session_exchange_count(session_id: int) -> int:

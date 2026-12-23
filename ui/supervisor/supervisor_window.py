@@ -444,6 +444,9 @@ class SupervisorWindow(BaseWindow):
         self.rpt_cashier_list.setStyleSheet(self._table_style())
         self.rpt_cashier_list.selectionModel().selectionChanged.connect(self._rpt_on_cashier_selected)
         ll.addWidget(self.rpt_cashier_list, stretch=1)
+        office_btn = self._outline_btn("🏦  Office refunds…")
+        office_btn.clicked.connect(self._rpt_office_refunds)
+        ll.addWidget(office_btn)
 
         # Right: header row + dashboard
         right = QFrame()
@@ -617,6 +620,10 @@ class SupervisorWindow(BaseWindow):
         if 0 <= i < len(ids):
             self._rpt_viewing_history = i != 0
             self._rpt_show_session(ids[i])
+
+    def _rpt_office_refunds(self):
+        from ui.shared.office_refunds_dialog import OfficeRefundsDialog
+        OfficeRefundsDialog(self, self._input_style(), self._table_style()).exec()
 
     def _rpt_open_history(self):
         from ui.shared.session_dashboard import SessionHistoryDialog
@@ -1318,7 +1325,7 @@ class SupervisorWindow(BaseWindow):
         try:
             ok = refund_receipt(self._vr_selected_tx_id, self.user["id"], reason, items, refund_type=rtype,
                                 paid_session_id=shift)
-        except ValueError as e:
+        except (ValueError, PermissionError) as e:
             # Reconciliation check caught an over-refund — e.g. two supervisors
             # working the same receipt at once. Surface it plainly and refresh
             # so the quantities shown reflect what's actually still refundable.
@@ -1356,18 +1363,22 @@ class SupervisorWindow(BaseWindow):
         else: QMessageBox.critical(self, "Failed", "Could not process refund.")
 
     def _vr_pick_shift(self):
-        """Which open shift is paying this refund. None = stop (none open, or cancelled)."""
+        """Who pays this refund: an open shift's id, or OFFICE_PAID. None = stop."""
+        from core.db_checkout import OFFICE_PAID, may_refund_from_office
         from core.db_users import session_label
         shifts = get_sessions(status="open")
-        if not shifts:
-            QMessageBox.warning(self, "No Open Shift",
-                "A refund is paid by an open shift, and none is open.\nOpen a shift first.")
-            return None
+        ids    = [s["id"] for s in shifts]
         labels = [f"{s['full_name']}  ·  {session_label(s)}" for s in shifts]
+        if may_refund_from_office(self.user["id"]):
+            ids.append(OFFICE_PAID); labels.append("Office / safe (no drawer)")
+        if not ids:
+            QMessageBox.warning(self, "No Open Shift",
+                "A refund is paid by an open shift, and none is open.\nOpen a shift first, or ask "
+                "a manager to refund from the office.")
+            return None
         choice, ok = QInputDialog.getItem(
-            self, "Paying Shift", "Which shift is paying this refund?\nIts drawer is the one the cash "
-            "comes out of.", labels, 0, False)
-        return shifts[labels.index(choice)]["id"] if ok else None
+            self, "Refund Paid From", "Where is the refund money coming from?", labels, 0, False)
+        return ids[labels.index(choice)] if ok else None
 
     def _vr_restore_stock(self, lines: list, what: str):
         """Put stock back after a void/refund that is ALREADY recorded.

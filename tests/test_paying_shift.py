@@ -173,3 +173,30 @@ class FloatSettings(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OfficeRefunds(unittest.TestCase):
+    """Paid from the office / safe: no drawer and no shift is charged."""
+
+    def setUp(self):
+        _settings()
+        C.set_many({"supervisor_office_refunds": "0"})
+        self.cashier, self.sup, self.mgr = _user("cashier"), _user("supervisor"), _user("manager")
+        self.sid = U.open_session(self.cashier)
+        self.sale = _sale(self.cashier, self.sid, 60)
+        _close(self.sid, self.sup)
+
+    def test_manager_can_and_no_shift_changes(self):
+        _refund(self.sale, self.mgr, 1, K.OFFICE_PAID)
+        self.assertEqual(CD.session_cash_summary(U.get_session_by_id(self.sid))["expected"], 160)
+        self.assertEqual(K.session_money(self.sid)["refunds"], 0)
+        mine = [r for r in K.office_refunds() if r["receipt_number"] == self.sale["receipt_number"]]
+        self.assertEqual([(r["amount"], r["cash"], r["user_id"]) for r in mine], [(30, 30, self.mgr)])
+        self.assertEqual(K.office_refunds("2000-01-01"), [])
+
+    def test_supervisor_only_when_the_manager_allows_it(self):
+        with self.assertRaises(PermissionError):
+            _refund(self.sale, self.sup, 1, K.OFFICE_PAID)
+        C.set_many({"supervisor_office_refunds": "1"})
+        _refund(self.sale, self.sup, 1, K.OFFICE_PAID)
+        self.assertFalse(K.may_refund_from_office(self.cashier))
