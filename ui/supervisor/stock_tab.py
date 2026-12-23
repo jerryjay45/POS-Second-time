@@ -5,7 +5,7 @@ Stock management tab.
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QPushButton, QLineEdit, QComboBox, QLabel, QFrame, QHeaderView,
-    QSpinBox, QAbstractItemView, QSplitter, QDialog, QMessageBox,
+    QAbstractItemView, QSplitter, QDialog, QMessageBox,
 )
 from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QIcon, QPixmap
@@ -24,6 +24,8 @@ from core.db_products import (
 )
 from core.db_config import get_int
 from core.db_users import get_user_by_id
+from ui.shared.qty_spinbox import QtySpinBox
+from utils.quantity import clean_qty
 
 
 def _stock_text(stock: int, threshold: int) -> str:
@@ -308,14 +310,13 @@ class StockAdjustDialog(QDialog):
         lay.addWidget(self.stock_card)
 
         lay.addWidget(self._section_lbl("Quantity"))
-        self.qty = QSpinBox()
-        self.qty.setMinimum(1); self.qty.setMaximum(99999); self.qty.setValue(1)
+        self.qty = QtySpinBox(maximum=99999)      # whole numbers or decimals
         self.qty.setFixedHeight(38)
         self.qty.setStyleSheet(
-            f"QSpinBox{{background:{WHITE};border:2px solid {BORDER};"
-            f"border-radius:7px;padding:0 10px;font-size:13px;color:{DARK_CARD};outline:none;}}"
-            f"QSpinBox:focus{{border-color:{AMBER};}}"
-            f"QSpinBox:hover{{border-color:{AMBER_LIGHTEST};}}"
+            f"QDoubleSpinBox{{background:{WHITE};border:2px solid {BORDER};"
+            f"border-radius:7px;padding:0;font-size:13px;color:{DARK_CARD};outline:none;}}"
+            f"QDoubleSpinBox:focus{{border-color:{AMBER};}}"
+            f"QDoubleSpinBox:hover{{border-color:{AMBER_LIGHTEST};}}"
         )
         lay.addWidget(self.qty)
 
@@ -380,7 +381,7 @@ class StockAdjustDialog(QDialog):
         return reply == QMessageBox.StandardButton.Yes
 
     def _do_add(self):
-        qty, reason = self.qty.value(), self.reason.currentText()
+        qty, reason = clean_qty(self.qty.value()), self.reason.currentText()
         if not self._confirm("Add", qty, reason):
             return
         adjust_stock(self.product_id, qty, reason, self.user["id"])
@@ -390,7 +391,7 @@ class StockAdjustDialog(QDialog):
         self.feedback.setText(f"✓  Added {qty} unit{'s' if qty != 1 else ''}")
 
     def _do_remove(self):
-        qty, reason = self.qty.value(), self.reason.currentText()
+        qty, reason = clean_qty(self.qty.value()), self.reason.currentText()
         if not self._confirm("Remove", qty, reason):
             return
         adjust_stock(self.product_id, -qty, reason, self.user["id"])
@@ -596,8 +597,8 @@ class StockTab(QWidget):
         # spinbox+icon-button content (~92px) or the header label itself
         # ("Remove Stock" alone measures ~86px of text) — my first pass
         # sized purely for content and clipped the "Remove Stock" header.
-        self.pool_table.setColumnWidth(2, 110)
-        self.pool_table.setColumnWidth(3, 130)
+        self.pool_table.setColumnWidth(2, 140)
+        self.pool_table.setColumnWidth(3, 140)
         self.pool_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.pool_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.pool_table.verticalHeader().setVisible(False)
@@ -662,7 +663,7 @@ class StockTab(QWidget):
 
         for row, g in enumerate(groups):
             self.pool_table.insertRow(row)
-            self.pool_table.setRowHeight(row, 40)
+            self.pool_table.setRowHeight(row, 52)
 
             name_item = QTableWidgetItem(g["name"])
             name_item.setData(Qt.ItemDataRole.UserRole, g["id"])
@@ -685,18 +686,18 @@ class StockTab(QWidget):
             # a fraction of the width, freeing real room for Group Name.
             add_w = QWidget(); add_l = QHBoxLayout(add_w)
             add_l.setContentsMargins(4, 2, 4, 2); add_l.setSpacing(4)
-            add_spin = QSpinBox(); add_spin.setMinimum(1); add_spin.setMaximum(9999)
-            add_spin.setValue(1); add_spin.setFixedHeight(28); add_spin.setFixedWidth(52)
+            add_spin = QtySpinBox()
+            add_spin.setFixedHeight(28); add_spin.setFixedWidth(68)
             add_spin.setStyleSheet(
-                f"QSpinBox{{background:{WHITE};border:1px solid {BORDER};"
-                f"border-radius:5px;padding:0 4px;font-size:11px;color:{DARK_CARD};outline:none;}}"
-                f"QSpinBox:focus{{border-color:{AMBER};}}"
+                f"QDoubleSpinBox{{background:{WHITE};border:1px solid {BORDER};"
+                f"border-radius:5px;padding:0;font-size:11px;color:{DARK_CARD};outline:none;}}"
+                f"QDoubleSpinBox:focus{{border-color:{AMBER};}}"
             )
             add_btn = _compact_icon_btn("plus", GREEN, GREEN_LIGHT, "Add stock")
             gid = g["id"]
             uid = self.user["id"]
             add_btn.clicked.connect(
-                lambda _, gid=gid, sp=add_spin: self._pool_adjust(gid, sp.value(), uid)
+                lambda _, gid=gid, sp=add_spin: self._pool_adjust(gid, clean_qty(sp.value()), uid)
             )
             add_l.addWidget(add_spin); add_l.addWidget(add_btn)
             self.pool_table.setCellWidget(row, 2, add_w)
@@ -704,16 +705,16 @@ class StockTab(QWidget):
             # Remove Stock widget — same compact treatment.
             rem_w = QWidget(); rem_l = QHBoxLayout(rem_w)
             rem_l.setContentsMargins(4, 2, 4, 2); rem_l.setSpacing(4)
-            rem_spin = QSpinBox(); rem_spin.setMinimum(1); rem_spin.setMaximum(9999)
-            rem_spin.setValue(1); rem_spin.setFixedHeight(28); rem_spin.setFixedWidth(52)
+            rem_spin = QtySpinBox()
+            rem_spin.setFixedHeight(28); rem_spin.setFixedWidth(68)
             rem_spin.setStyleSheet(
-                f"QSpinBox{{background:{WHITE};border:1px solid {BORDER};"
-                f"border-radius:5px;padding:0 4px;font-size:11px;color:{DARK_CARD};outline:none;}}"
-                f"QSpinBox:focus{{border-color:{AMBER};}}"
+                f"QDoubleSpinBox{{background:{WHITE};border:1px solid {BORDER};"
+                f"border-radius:5px;padding:0;font-size:11px;color:{DARK_CARD};outline:none;}}"
+                f"QDoubleSpinBox:focus{{border-color:{AMBER};}}"
             )
             rem_btn = _compact_icon_btn("minus", RED, RED_LIGHT, "Remove stock")
             rem_btn.clicked.connect(
-                lambda _, gid=gid, sp=rem_spin: self._pool_adjust(gid, -sp.value(), uid)
+                lambda _, gid=gid, sp=rem_spin: self._pool_adjust(gid, -clean_qty(sp.value()), uid)
             )
             rem_l.addWidget(rem_spin); rem_l.addWidget(rem_btn)
             self.pool_table.setCellWidget(row, 3, rem_w)
