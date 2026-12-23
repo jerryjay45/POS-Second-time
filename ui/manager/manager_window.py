@@ -31,7 +31,7 @@ from core.db_config   import (
     get_business, update_business, get, set as cfg_set, set_many,
     clean_lines, BUSINESS_TEXT_MAX,
     gct_rate, get_pg_config, save_pg_config, get_quick_keys, save_quick_keys,
-    get_bool, get_float,
+    get_float,
 )
 from core.db_products import get_products, get_product_by_id, get_groups, add_group, delete_group, update_group_margin, recalculate_all_cases
 from ui.shared.checkbox import make_checkbox
@@ -376,21 +376,6 @@ class ManagerWindow(SupervisorWindow):
     # ── Setup → Cash Drawer ─────────────────────────────────────────
     def _build_cash_drawer_tab(self):
         scroll, fw, lay = self._settings_page("Cash Drawer")
-        box, pb = self._toggle_frame()
-        self.cd_enabled, g = self._toggle_block(
-            "Track the cash drawer (opening float, counted cash and variance)",
-            "When on, every new session starts with the standard float. A supervisor or manager "
-            "counts the drawer when the session closes, and the Reports tab and the Z-report show "
-            "expected cash, counted cash and the variance. When off, none of this appears anywhere.")
-        pb.addLayout(g)
-        self.cd_count, g = self._toggle_block(
-            "Count the drawer when a session closes",
-            "When on, closing a session asks for the counted cash, and the report shows the variance "
-            "(over or short). Turn it off to keep the float, paid-outs and expected cash without ever "
-            "counting: nothing shows as \"count pending\" and no variance is calculated. A count that was "
-            "already saved is kept.")
-        pb.addLayout(g)
-        lay.addWidget(box)
         form = QFormLayout(); form.setSpacing(12)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         self.cd_float = QDoubleSpinBox(); self.cd_float.setRange(0, 1_000_000); self.cd_float.setDecimals(2)
@@ -398,37 +383,41 @@ class ManagerWindow(SupervisorWindow):
         self.cd_float.setStyleSheet(self._spin_style())
         form.addRow(self._flabel("Standard float"),
                     self._hinted(self.cd_float,
-                                 "The cash every session starts with. Sessions that open automatically at "
-                                 "login use it. Each session keeps the amount it opened with, so changing "
-                                 "this never alters old sessions."))
+                                 "The cash every session starts with. 0 means no float. A session that "
+                                 "opens automatically at login asks the cashier to confirm it. Each session "
+                                 "keeps the amount it opened with, so changing this never alters old sessions."))
+        self.cd_count_by = QComboBox(); self.cd_count_by.setFixedHeight(36); self.cd_count_by.setFixedWidth(240)
+        self.cd_count_by.setStyleSheet(self._combo_style())
+        for key, label in (("nobody", "Nobody"), ("cashier", "Cashier (supervisor confirms)"),
+                           ("supervisor", "Supervisor or manager")):
+            self.cd_count_by.addItem(label, key)
+        form.addRow(self._flabel("Counted by"),
+                    self._hinted(self.cd_count_by,
+                                 "Who counts the drawer when a shift ends. A cashier counts without seeing "
+                                 "the expected cash, then a supervisor or manager confirms or corrects it."))
         lay.addLayout(form)
         lay.addWidget(self._fhint(
             "For one shift that needs a different amount, a supervisor or manager can change that "
             "session's float from the Cash button on the Reports tab, or enter it when opening the "
             "session by hand. Only a manager can correct a count once it is saved."))
-        self.cd_enabled.toggled.connect(self.cd_float.setEnabled)
-        self.cd_enabled.toggled.connect(self.cd_count.setEnabled)
         page = self._settings_footer(scroll, fw, lay, "cd_feedback", "💾  Save Cash Drawer", self._cd_save)
         self._cd_load(); self._cd_clean = self._cd_state()
         return page
 
     def _cd_load(self):
-        self.cd_enabled.setChecked(get_bool("cash_drawer_enabled", False))
         self.cd_float.setValue(get_float("cash_drawer_float", 0.0))
-        self.cd_count.setChecked(get_bool("cash_drawer_count_enabled", True))
-        self.cd_float.setEnabled(self.cd_enabled.isChecked())
-        self.cd_count.setEnabled(self.cd_enabled.isChecked())
+        from core.cash_drawer import count_by
+        self.cd_count_by.setCurrentIndex(max(0, self.cd_count_by.findData(count_by())))
 
     def _cd_state(self):
-        return (self.cd_enabled.isChecked(), round(self.cd_float.value(), 2), self.cd_count.isChecked())
+        return (round(self.cd_float.value(), 2), self.cd_count_by.currentData())
 
     def _cd_save(self):
         try:
-            set_many({"cash_drawer_enabled": "1" if self.cd_enabled.isChecked() else "0",
-                      "cash_drawer_float": f"{self.cd_float.value():.2f}",
-                      "cash_drawer_count_enabled": "1" if self.cd_count.isChecked() else "0"})
+            set_many({"cash_drawer_float": f"{self.cd_float.value():.2f}",
+                      "cash_drawer_count_by": self.cd_count_by.currentData()})
             self._cd_clean = self._cd_state()
-            self._flash("cd_feedback", "✓  Cash drawer settings saved. The standard float applies to new sessions; the count setting applies now.")
+            self._flash("cd_feedback", "✓  Cash drawer settings saved. The standard float applies to new sessions; who counts applies now.")
         except Exception as e:
             self._flash("cd_feedback", str(e), ok=False)
 

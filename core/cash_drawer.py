@@ -7,30 +7,37 @@ all agree:
     expected = opening float + cash sales - cash refunds - paid-outs - safe drops
     variance = counted cash  - expected          (negative = the drawer is short)
 
-Counting can be switched off (Setup -> Cash Drawer): then nothing is ever "pending" and no
-variance exists, but float, cash sales, refunds, paid-outs and expected cash all still work.
+A float of 0 means the shop uses none; everything else still works. Counting can be set to
+Nobody (then nothing is ever "pending"), the cashier (blind, then confirmed by a supervisor)
+or a supervisor/manager.
 
-Cash sales are what session_tender_summary() already reports (a split sale contributes only
-its cash part), so this matches the Reports dashboard's Cash line. Change given back to the
-customer is not subtracted: a sale's total is what stays in the drawer, not what was handed over.
+Cash sales are what session_tender_summary() reports (a split sale contributes only its cash
+part). Cash refunds are those this shift paid, whichever shift made the sale.
 
-A session with no recorded float (float_amount is NULL: tracking was off when it opened)
-has no cash summary at all.
+Only sessions opened by an older version with tracking off have no float (NULL); they have no
+cash summary.
 """
 from __future__ import annotations
 
 
-def enabled() -> bool:
-    from core.db_config import get_bool
-    return get_bool("cash_drawer_enabled", False)
+COUNT_BY = ("nobody", "cashier", "supervisor")
+
+
+def count_by() -> str:
+    """Setup -> Cash Drawer: who counts the drawer when a shift ends."""
+    from core.db_config import get
+    v = get("cash_drawer_count_by", "nobody")
+    return v if v in COUNT_BY else "nobody"
 
 
 def count_enabled() -> bool:
-    """Whether the drawer is counted when a session closes (Setup -> Cash Drawer). Defaults to on,
-    so databases from before this setting existed behave as they always did. Only meaningful
-    while tracking itself is on."""
-    from core.db_config import get_bool
-    return enabled() and get_bool("cash_drawer_count_enabled", True)
+    return count_by() != "nobody"
+
+
+def float_needs_confirming(session: dict | None) -> bool:
+    """True for an open shift with a float that nobody has agreed to yet."""
+    return bool(session and session.get("status") == "open" and (session.get("float_amount") or 0) > 0
+                and not session.get("float_confirmed_at"))
 
 
 def standard_float() -> float:
@@ -61,6 +68,7 @@ def session_cash_summary(session: dict | None) -> dict | None:
     safe_drops = paid_out_total(session["id"], "safe_drop")
     expected = compute_expected(session["float_amount"], sales, refunds, paid_outs, safe_drops)
     counted = session.get("counted_cash")
+    own = session.get("cashier_count")
     counter = get_user_by_id(session["counted_by"]) if session.get("counted_by") else None
     return {
         "float":        round(session["float_amount"], 2),
@@ -73,6 +81,9 @@ def session_cash_summary(session: dict | None) -> dict | None:
         "counted":      None if counted is None else round(counted, 2),
         "variance":     compute_variance(counted, expected),
         "counted_by":   counter["full_name"] if counter else "",
+        "cashier_count": None if own is None else round(own, 2),
+        # the cashier has yet to count: expected cash must not be printed
+        "blind":        count_by() == "cashier" and own is None and counted is None,
         "counted_at":   session.get("counted_at") or "",
         "is_open":      session.get("status") == "open",
         # closed and not yet counted -> the dashboard shows "Count pending"

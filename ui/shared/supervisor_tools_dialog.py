@@ -22,7 +22,6 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit, QMessageBox, QFrame,
 )
 
-from core import cash_drawer
 from core.db_users import add_paid_out, set_session_float, get_session_by_id
 from ui.shared.cash_drawer_dialogs import _spin, _btn, _label, money
 from ui.shared.theme import (
@@ -116,7 +115,6 @@ class SupervisorToolsDialog(QDialog):
         self.status = _label("", size=11, color=LABEL_TEXT, wrap=True)
         bl.addWidget(self.status)
 
-        cash_on = cash_drawer.enabled()
         has_float = bool(s and s.get("float_amount") is not None)
         is_open = bool(s and s.get("status") == "open")
         self._buttons: dict[str, QPushButton] = {}
@@ -134,11 +132,10 @@ class SupervisorToolsDialog(QDialog):
             b.clicked.connect(slot)
             bl.addWidget(b); self._buttons[key] = b
 
-        if cash_on:
-            tip = "" if has_float else "This session has no float recorded. Set the float first."
-            add("paid_out",  "➖  Paid-out…",    lambda: self._cash("paid_out"),  is_open and has_float, tip)
-            add("safe_drop", "🏦  Safe drop…",   lambda: self._cash("safe_drop"), is_open and has_float, tip)
-            add("float",     "💵  Change float…", lambda: self._cash("float"),    is_open)
+        tip = "" if has_float else "This session has no float recorded. Set the float first."
+        add("paid_out",  "➖  Paid-out…",    lambda: self._cash("paid_out"),  is_open and has_float, tip)
+        add("safe_drop", "🏦  Safe drop…",   lambda: self._cash("safe_drop"), is_open and has_float, tip)
+        add("float",     "💵  Change float…", lambda: self._cash("float"),    is_open)
         add("x", "🧾  Print X-report", self._x_report, s is not None,
             "Totals so far for this shift. Does not close the session.")
         add("end", "⏹  End of shift…", self._end_shift, is_open and self._carts_empty,

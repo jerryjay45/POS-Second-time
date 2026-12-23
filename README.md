@@ -41,7 +41,7 @@ A full-featured, open-source Point of Sale application for retail businesses, bu
 - **Stock Settings** (stock tracking, low-stock warning) and **Import** from legacy DBF stock files
 - **Users** (cashier / supervisor / manager roles) and **Permissions** (for example, requiring a supervisor to remove cart items)
 - **Business** details, **Tax & Currency** (GCT), **Checkout & Appearance** (colour theme and till options)
-- **Cash Drawer** — opening float, counted cash and variance per session
+- **Cash Drawer** — float or no float; counted by nobody, the cashier (blind, supervisor confirms) or a supervisor/manager; a refund comes out of the drawer of the shift that pays it
 - **Receipt (advanced)** and **Pickup (advanced)** layout editors, and printer configuration with test print
 - Backup destinations, schedule and restore
 - A **PostgreSQL** settings screen. It only stores the connection details: sync is not implemented in this version (see [Multiple tills](#multiple-tills))

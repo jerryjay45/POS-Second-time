@@ -136,10 +136,25 @@ _DEFAULTS = {
     "stock_tracking":        "0",          # track and decrement stock on sales
 
     # Cash drawer (Setup -> Cash Drawer). Off = nothing cash-related is recorded or shown.
-    "cash_drawer_enabled":   "0",          # track opening float, counted cash and variance per session
-    "cash_drawer_float":     "0",          # standard float every new session starts with
-    "cash_drawer_count_enabled": "1",      # count the drawer when a session closes (off = no count prompt, no "count pending", no variance)
+    # "cash_drawer_count_by" (nobody / cashier / supervisor) is added by _upgrade_cash_drawer()
+    "cash_drawer_enabled":   "0",          # old switch, only read once by the upgrade
+    "cash_drawer_float":     "0",          # standard float every new session starts with; 0 = no float
+    "cash_drawer_count_enabled": "1",      # old switch, only read once by the upgrade
 }
+
+
+def _upgrade_cash_drawer(con):
+    """Turn the old on/off switches into "who counts", once. A shop that had tracking off
+    starts with no float and nobody counting."""
+    if con.execute("SELECT 1 FROM settings WHERE key = 'cash_drawer_count_by'").fetchone():
+        return
+    old = dict(con.execute("SELECT key, value FROM settings WHERE key IN "
+                           "('cash_drawer_enabled', 'cash_drawer_count_enabled')").fetchall())
+    tracking = old.get("cash_drawer_enabled") == "1"
+    by = "supervisor" if tracking and old.get("cash_drawer_count_enabled", "1") == "1" else "nobody"
+    con.execute("INSERT INTO settings (key, value) VALUES ('cash_drawer_count_by', ?)", (by,))
+    if not tracking:
+        con.execute("UPDATE settings SET value = '0' WHERE key = 'cash_drawer_float'")
 
 
 def init_db():
@@ -157,6 +172,8 @@ def init_db():
             "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
             list(_DEFAULTS.items())
         )
+
+        _upgrade_cash_drawer(con)
 
         # Seed 8 empty quick-key slots
         con.executemany(

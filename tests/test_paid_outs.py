@@ -5,12 +5,12 @@ Run from the project folder:   python -m unittest tests.test_paid_outs -v
 """
 import unittest
 
-from tests.test_cash_drawer import _user, _sale, U, C, CD      # shared throwaway data folder + helpers
+from tests.test_cash_drawer import _user, _sale, _untracked, U, C, CD      # shared throwaway data folder + helpers
 
 
 class PaidOuts(unittest.TestCase):
     def setUp(self):
-        C.set_many({"cash_drawer_enabled": "1", "cash_drawer_float": "100"})
+        C.set_many({"cash_drawer_count_by": "supervisor", "cash_drawer_float": "100"})
         self.cashier, self.sup, self.mgr = _user("cashier"), _user("supervisor"), _user("manager")
         self.sid = U.open_session(self.cashier, opened_by=self.sup)
 
@@ -66,8 +66,7 @@ class PaidOuts(unittest.TestCase):
             U.add_paid_out(self.sid, 5, "too late", self.sup)
 
     def test_session_without_float_has_no_paid_outs(self):
-        C.set_many({"cash_drawer_enabled": "0"})
-        sid = U.open_session(self.cashier)
+        sid = _untracked(self.cashier)
         with self.assertRaises(ValueError):
             U.add_paid_out(sid, 5, "ice", self.sup)
 
@@ -79,7 +78,7 @@ class PaidOuts(unittest.TestCase):
 
 class DrawerOpens(unittest.TestCase):
     def setUp(self):
-        C.set_many({"cash_drawer_enabled": "1", "cash_drawer_float": "50"})
+        C.set_many({"cash_drawer_count_by": "supervisor", "cash_drawer_float": "50"})
         self.cashier, self.sup = _user("cashier"), _user("supervisor")
         self.sid = U.open_session(self.cashier)
 
@@ -113,7 +112,7 @@ if __name__ == "__main__":
 
 class SafeDrops(unittest.TestCase):
     def setUp(self):
-        C.set_many({"cash_drawer_enabled": "1", "cash_drawer_float": "100"})
+        C.set_many({"cash_drawer_count_by": "supervisor", "cash_drawer_float": "100"})
         self.cashier, self.sup, self.mgr = _user("cashier"), _user("supervisor"), _user("manager")
         self.sid = U.open_session(self.cashier, opened_by=self.sup)
 
@@ -173,7 +172,7 @@ class SafeDrops(unittest.TestCase):
 class XReport(unittest.TestCase):
     def test_x_report_is_titled_and_includes_the_cash_section(self):
         from utils import receipt_formatter as F
-        C.set_many({"cash_drawer_enabled": "1", "cash_drawer_float": "100"})
+        C.set_many({"cash_drawer_count_by": "supervisor", "cash_drawer_float": "100"})
         cashier, sup = _user("cashier"), _user("supervisor")
         sid = U.open_session(cashier)
         U.add_paid_out(sid, 20, "", sup, kind="safe_drop")
@@ -188,26 +187,26 @@ class XReport(unittest.TestCase):
 
 
 class CountToggle(unittest.TestCase):
-    """Setup -> Cash Drawer -> 'Count the drawer when a session closes'."""
+    """Setup -> Cash Drawer -> 'Counted by'."""
 
     def setUp(self):
-        C.set_many({"cash_drawer_enabled": "1", "cash_drawer_float": "100", "cash_drawer_count_enabled": "1"})
+        C.set_many({"cash_drawer_float": "100", "cash_drawer_count_by": "supervisor"})
         self.cashier, self.sup, self.mgr = _user("cashier"), _user("supervisor"), _user("manager")
         self.sid = U.open_session(self.cashier, opened_by=self.sup)
 
     def tearDown(self):
-        C.set_many({"cash_drawer_count_enabled": "1"})
+        C.set_many({"cash_drawer_count_by": "supervisor"})
 
     def summary(self):
         return CD.session_cash_summary(U.get_session_by_id(self.sid))
 
-    def test_default_is_on_so_old_databases_behave_as_before(self):
+    def test_supervisor_counting_makes_a_closed_shift_pending(self):
         self.assertTrue(CD.count_enabled())
         U.close_session(self.sid, 0, closed_by=self.sup)
         self.assertTrue(self.summary()["pending"])
 
     def test_off_means_nothing_pending_and_no_variance(self):
-        C.set_many({"cash_drawer_count_enabled": "0"})
+        C.set_many({"cash_drawer_count_by": "nobody"})
         U.add_paid_out(self.sid, 10, "ice", self.sup)
         U.close_session(self.sid, 0, closed_by=self.sup)
         s = self.summary()
@@ -217,7 +216,7 @@ class CountToggle(unittest.TestCase):
         self.assertEqual(s["expected"], 90)                 # float and paid-outs still work
 
     def test_cannot_enter_a_new_count_while_off(self):
-        C.set_many({"cash_drawer_count_enabled": "0"})
+        C.set_many({"cash_drawer_count_by": "nobody"})
         U.close_session(self.sid, 0, closed_by=self.sup)
         with self.assertRaises(ValueError):
             U.set_session_count(self.sid, 100, self.sup)
@@ -225,22 +224,22 @@ class CountToggle(unittest.TestCase):
     def test_existing_count_survives_and_a_manager_can_still_correct_it(self):
         U.close_session(self.sid, 0, closed_by=self.sup)
         U.set_session_count(self.sid, 95, self.sup)
-        C.set_many({"cash_drawer_count_enabled": "0"})
+        C.set_many({"cash_drawer_count_by": "nobody"})
         s = self.summary()
         self.assertEqual((s["counted"], s["variance"]), (95, -5))
         U.set_session_count(self.sid, 100, self.mgr)         # correction of a saved count is still allowed
         self.assertEqual(self.summary()["variance"], 0)
 
     def test_turning_it_back_on_makes_uncounted_closed_sessions_pending_again(self):
-        C.set_many({"cash_drawer_count_enabled": "0"})
+        C.set_many({"cash_drawer_count_by": "nobody"})
         U.close_session(self.sid, 0, closed_by=self.sup)
-        C.set_many({"cash_drawer_count_enabled": "1"})
+        C.set_many({"cash_drawer_count_by": "supervisor"})
         self.assertTrue(self.summary()["pending"])
         U.set_session_count(self.sid, 100, self.sup)
 
     def test_z_report_drops_the_counted_line_when_off(self):
         from utils import receipt_formatter as F
-        C.set_many({"cash_drawer_count_enabled": "0"})
+        C.set_many({"cash_drawer_count_by": "nobody"})
         U.close_session(self.sid, 0, closed_by=self.sup)
         text = "\n".join(t for t, _k in F._cash_drawer_section(self.summary(), "$", 42))
         self.assertIn("Expected cash:", text)

@@ -214,7 +214,7 @@ class SessionDashboard(QScrollArea):
     def show_data(self, d: dict):
         t = d["totals"]
         self.cards["total_sales"].setText(format_currency(t["total_sales"]))
-        self.cards["total_gct"].setText(format_currency(t["total_gct"]))
+        self.cards["total_gct"].setText(format_currency(d["money"]["gct_net"]))
         self.cards["transactions"].setText(str(t["transaction_count"]))
         self.cards["discounts"].setText(format_currency(t["total_discount"]))
 
@@ -287,6 +287,8 @@ class SessionDashboard(QScrollArea):
             L.addWidget(_row("Safe drops", m(-c["safe_drops"]), color=RED))
         L.addWidget(_row("Expected cash" + (" so far" if c["is_open"] else ""), m(c["expected"]),
                          bold=True, shaded=True))
+        if c.get("cashier_count") is not None:
+            L.addWidget(_row("Cashier's count", m(c["cashier_count"])))
         if c["counted"] is not None:
             L.addWidget(_row("Counted cash", m(c["counted"]), bold=True))
             v = c["variance"]

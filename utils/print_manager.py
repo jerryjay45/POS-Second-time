@@ -533,9 +533,9 @@ def print_session(session: dict, report_type: str = "full",
         from core.db_checkout import (
             session_totals, session_group_totals,
             session_voided_receipts, get_session_receipts,
-            get_receipt_by_id,
+            get_receipt_by_id, session_money, session_refunds,
         )
-        from core.db_users import get_user_by_id, get_session_by_id, session_label
+        from core.db_users import get_user_by_id, get_session_by_id, session_label, get_paid_outs
         from core.cash_drawer import session_cash_summary
 
         biz, currency = _get_biz_and_currency()
@@ -543,12 +543,18 @@ def print_session(session: dict, report_type: str = "full",
         cash      = session_cash_summary(get_session_by_id(session["id"]))   # fresh: a count may be new
         grp_totals = session_group_totals(session["id"])
         voided    = session_voided_receipts(session["id"])
+        refunds   = session_refunds(session["id"])
+        names     = lambda uid: (get_user_by_id(uid) or {}).get("full_name", "") if uid else ""
+        for v in voided:
+            v["voided_by_name"] = names(v.get("voided_by"))
+        for r in refunds:
+            r["by_name"] = names(r.get("user_id"))
 
         all_receipts = None
         if report_type in ("full", "products"):
             receipts     = get_session_receipts(session["id"])
             all_receipts = [get_receipt_by_id(r["id"]) for r in receipts
-                            if r.get("status") == "completed"]
+                            if r.get("status") != "voided"]
 
         cashier      = get_user_by_id(session["user_id"])
         cashier_name = cashier["full_name"] if cashier else "Unknown"
@@ -567,6 +573,8 @@ def print_session(session: dict, report_type: str = "full",
             currency=currency, report_type=report_type,
             group_totals=grp_totals, voided_receipts=voided,
             all_receipts=all_receipts, cash=cash,
+            money=session_money(session["id"]), refunds=refunds,
+            paid_outs=get_paid_outs(session["id"], include_voided=False)[::-1],
         ))
         text = "\n".join(t for t, _k in lines)
         cashier_folder = _cashier_folder_by_user_id(session.get("user_id"))

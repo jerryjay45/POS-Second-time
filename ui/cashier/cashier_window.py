@@ -102,6 +102,8 @@ class CashierWindow(BaseWindow):
             self._resuming    = False
 
         self._session_closing = False   # set True when supervisor closes session
+        self._in_checkout     = False
+        self._count_due       = None    # session closed remotely, waiting for the cashier's count
 
         # 3 independent carts
         self.carts       = [[] for _ in range(3)]
@@ -113,6 +115,7 @@ class CashierWindow(BaseWindow):
         self._refresh_table()  # show the empty-cart placeholder immediately on launch
         self._start_clock()
         self._show_session_started_popup()
+        QTimer.singleShot(0, self._check_float)     # after the till is on screen
 
         # Listen for supervisor session broadcasts
         from PyQt6.QtWidgets import QApplication
@@ -1337,11 +1340,14 @@ class CashierWindow(BaseWindow):
         if hasattr(app, "session_closed"):
             app.session_closed.emit(sid)   # lets open supervisor/manager screens refresh
         fresh = get_session_by_id(sid)
-        from core.cash_drawer import count_enabled
-        if fresh and fresh.get("float_amount") is not None and count_enabled():
-            # Same as closing from Reports: count now, or leave it pending for later.
-            from ui.shared.cash_drawer_dialogs import CashDrawerDialog
-            CashDrawerDialog(self, sid, supervisor, focus_count=True).exec()
+        from core.cash_drawer import count_by
+        if fresh and fresh.get("float_amount") is not None and count_by() != "nobody":
+            # Count now, or leave it pending for later.
+            from ui.shared.cash_drawer_dialogs import CashDrawerDialog, cashier_count
+            if count_by() == "cashier":
+                cashier_count(self, sid, self.user["id"])
+            else:
+                CashDrawerDialog(self, sid, supervisor, focus_count=True).exec()
         self.logout_requested.emit()
         self.force_close()
 
@@ -1364,9 +1370,15 @@ class CashierWindow(BaseWindow):
                 "You don't have an active session.\n"
                 "Please ask your supervisor to open one.")
             return
+        if not self._check_float(): return
         from ui.cashier.checkout_dialog import CheckoutDialog
         dlg = CheckoutDialog(self.cart, self.user, self._session_id, self)
-        if dlg.exec():
+        self._in_checkout = True
+        try:
+            paid = dlg.exec()
+        finally:
+            self._in_checkout = False
+        if paid:
             self._show_change(dlg.change_given)
             if hasattr(dlg, "last_txn_id") and dlg.last_txn_id:
                 self._last_txn_id = dlg.last_txn_id
@@ -1375,9 +1387,32 @@ class CashierWindow(BaseWindow):
             self._refresh_table(); self._update_totals()
             self.search_input.setFocus()
             # Auto-logout if supervisor closed the session during this sale
-            if self._session_closing:
+            if self._session_closing and self._count_due is None:
                 self.logout_requested.emit()
                 self.force_close()
+        if self._count_due is not None:
+            self._count_after_remote_close()
+
+    def _check_float(self) -> bool:
+        """False while this shift's float is still unconfirmed."""
+        from core.db_users import get_session_by_id
+        from core.cash_drawer import float_needs_confirming
+        session = get_session_by_id(self._session_id) if self._session_id else None
+        if not float_needs_confirming(session):
+            return True
+        from ui.shared.cash_drawer_dialogs import confirm_float
+        return confirm_float(self, session, self.user["id"])
+
+    def _count_after_remote_close(self):
+        """A supervisor closed this shift from another screen: take the cashier's count,
+        then log out."""
+        sid, self._count_due = self._count_due, None
+        if sid is None:
+            return
+        from ui.shared.cash_drawer_dialogs import cashier_count
+        cashier_count(self, sid, self.user["id"])
+        self.logout_requested.emit()
+        self.force_close()
 
     def _on_session_closed_by_supervisor(self, session_id: int):
         """Called when the supervisor closes this cashier's session."""
@@ -1386,6 +1421,11 @@ class CashierWindow(BaseWindow):
         self._session_closing = True
         self._session_id      = None
         self._show_supervisor_closed_banner()
+        from core.cash_drawer import count_by
+        if count_by() == "cashier":
+            self._count_due = session_id
+            if not self._in_checkout:        # a sale being paid finishes first
+                QTimer.singleShot(0, self._count_after_remote_close)
 
     def _on_session_opened_by_supervisor(self, user_id: int):
         """Called when the supervisor opens a session for this cashier."""
@@ -1400,6 +1440,7 @@ class CashierWindow(BaseWindow):
         self._session_id      = session["id"]
         self._session_closing = False
         self._show_session_activated_banner()
+        QTimer.singleShot(0, self._check_float)
 
     def _show_session_activated_banner(self):
         """Brief green banner shown when supervisor opens a session for this cashier."""

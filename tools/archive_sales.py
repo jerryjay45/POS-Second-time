@@ -295,6 +295,9 @@ def ensure_archive_file(path: str):
         c.execute("PRAGMA journal_mode=DELETE")          # one self-contained file
         if new:
             c.executescript(schema_sql())
+        elif "paid_session_id" not in table_columns(c, "refunds"):    # archive from an older version
+            c.execute("ALTER TABLE refunds ADD COLUMN paid_session_id INTEGER DEFAULT NULL")
+            c.commit()
     finally:
         c.close()
 
