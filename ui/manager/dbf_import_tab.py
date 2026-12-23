@@ -21,6 +21,7 @@ Not currently implemented (present in some DBF exports but not mapped):
 from __future__ import annotations
 import os
 
+from utils.quantity import clean_qty
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView,
@@ -209,7 +210,7 @@ class _ImportWorker(QThread):
                             qty = float(r.get("quantity") or 0)
                             if qty != 0:
                                 from core.db_products import adjust_stock
-                                adjust_stock(existing["id"], int(qty),
+                                adjust_stock(existing["id"], clean_qty(qty),
                                              "DBF import", adjusted_by=None)
                         updated += 1
                         disc_note = disc_source.strip() if opts.get("import_discounts") and disc_source else ""
@@ -238,7 +239,7 @@ class _ImportWorker(QThread):
                             qty = float(r.get("quantity") or 0)
                             if qty > 0:
                                 from core.db_products import adjust_stock
-                                adjust_stock(new_id, int(qty), "DBF import", adjusted_by=None)
+                                adjust_stock(new_id, clean_qty(qty), "DBF import", adjusted_by=None)
                         created += 1
                         self.row_done.emit({"name": name, "barcode": barcode,
                                             "status": "created", "reason": ""})

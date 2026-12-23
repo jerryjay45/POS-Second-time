@@ -142,7 +142,10 @@ def init_db():
         for col, ddl in (("float_amount", "REAL DEFAULT NULL"),
                          ("counted_cash", "REAL DEFAULT NULL"),
                          ("counted_by",   "INTEGER DEFAULT NULL"),
-                         ("counted_at",   "TEXT DEFAULT NULL")):
+                         ("counted_at",   "TEXT DEFAULT NULL"),
+                         ("cashier_count",      "REAL DEFAULT NULL"),   # the cashier's blind count
+                         ("cashier_counted_at", "TEXT DEFAULT NULL"),
+                         ("float_confirmed_at", "TEXT DEFAULT NULL")):
             if col not in cols:
                 con.execute(f"ALTER TABLE sessions ADD COLUMN {col} {ddl}")
         # Each cashier's sessions are numbered 1, 2, 3... (the shown number is session_label());
@@ -284,26 +287,26 @@ def open_session(user_id: int, opened_by: int = None, float_amount: float = None
     """Open a new cashier session. Returns session id.
     opened_by is the supervisor/manager who opened it (None = self-opened / auto-opened).
 
-    Cash drawer: when tracking is on (Setup -> Cash Drawer) the session starts with
-    `float_amount`, or with the standard float if none is given, and that amount is saved
-    on the session so changing the standard later never alters old sessions. With tracking
-    off the float stays NULL and nothing cash-related is recorded.
+    Cash drawer: every session starts with `float_amount`, or with the standard float if
+    none is given (0 = the shop uses no float). The amount is saved on the session, so
+    changing the standard later never alters old sessions. A float given by the person
+    opening the session by hand counts as confirmed.
     """
+    confirmed = opened_by is not None
     if float_amount is None:
-        from core.db_config import get_bool, get_float
-        if get_bool("cash_drawer_enabled", False):
-            float_amount = max(0.0, get_float("cash_drawer_float", 0.0))
+        from core.db_config import get_float
+        float_amount = max(0.0, get_float("cash_drawer_float", 0.0))
     elif float_amount < 0:
         raise ValueError("The float can't be negative.")
-    if float_amount is not None:
-        float_amount = round(float(float_amount), 2)
+    float_amount = round(float(float_amount), 2)
     with _conn() as con:
         for attempt in range(3):          # two tills opening this cashier's session at once can collide
             try:
                 cur = con.execute(
-                    "INSERT INTO sessions (user_id, opened_by, float_amount, cashier_seq) VALUES (?, ?, ?, "
+                    "INSERT INTO sessions (user_id, opened_by, float_amount, float_confirmed_at, cashier_seq) "
+                    "VALUES (?, ?, ?, CASE WHEN ? THEN datetime('now', 'localtime') END, "
                     "(SELECT COALESCE(MAX(cashier_seq), 0) + 1 FROM sessions WHERE user_id = ?))",
-                    (user_id, opened_by, float_amount, user_id)
+                    (user_id, opened_by, float_amount, confirmed, user_id)
                 )
                 break
             except sqlite3.IntegrityError:
@@ -365,7 +368,8 @@ def set_session_float(session_id: int, amount: float, changed_by: int, note: str
                              "locked. A manager can correct the count instead.")
         if s["float_amount"] is not None and round(s["float_amount"], 2) == amount:
             return amount                           # nothing changed: no log entry
-        con.execute("UPDATE sessions SET float_amount = ? WHERE id = ?", (amount, session_id))
+        con.execute("UPDATE sessions SET float_amount = ?, float_confirmed_at = datetime('now', 'localtime') "
+                    "WHERE id = ?", (amount, session_id))
         con.execute("INSERT INTO session_cash_log (session_id, kind, old_value, new_value, changed_by, note) "
                     "VALUES (?, 'float', ?, ?, ?, ?)",
                     (session_id, s["float_amount"], amount, changed_by, (note or "").strip()[:120]))
@@ -405,6 +409,41 @@ def set_session_count(session_id: int, counted: float, changed_by: int, note: st
                     (session_id, s["counted_cash"], counted, changed_by, (note or "").strip()[:120]))
         con.commit()
         return counted
+
+
+def confirm_session_float(session_id: int, user_id: int) -> None:
+    """The person on the till agrees the float in the drawer matches the session's."""
+    with _conn() as con:
+        con.execute("UPDATE sessions SET float_confirmed_at = datetime('now', 'localtime') "
+                    "WHERE id = ? AND float_confirmed_at IS NULL AND (user_id = ? OR ? IN "
+                    "(SELECT id FROM users WHERE role IN ('supervisor', 'manager')))",
+                    (session_id, user_id, user_id))
+        con.commit()
+
+
+def set_cashier_count(session_id: int, counted: float, cashier_id: int) -> float:
+    """The cashier's own blind count of a closed shift. Saved once; a supervisor or manager
+    then confirms or corrects it with set_session_count()."""
+    from core.cash_drawer import count_by
+    counted = _clean_amount(counted)
+    if count_by() != "cashier":
+        raise ValueError("Cashier counting is turned off in Setup \u2192 Cash Drawer.")
+    with _conn() as con:
+        s = con.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if not s:
+            raise ValueError("That session no longer exists.")
+        if s["user_id"] != cashier_id:
+            raise PermissionError("Only the cashier of this shift can count it.")
+        if s["status"] != "closed" or s["float_amount"] is None:
+            raise ValueError("The shift has to be closed before it is counted.")
+        if s["cashier_count"] is not None or s["counted_cash"] is not None:
+            raise ValueError("This shift has already been counted.")
+        con.execute("UPDATE sessions SET cashier_count = ?, cashier_counted_at = datetime('now', 'localtime') "
+                    "WHERE id = ?", (counted, session_id))
+        con.execute("INSERT INTO session_cash_log (session_id, kind, old_value, new_value, changed_by, note) "
+                    "VALUES (?, 'count', NULL, ?, ?, ?)", (session_id, counted, cashier_id, "Cashier's count"))
+        con.commit()
+    return counted
 
 
 def get_cash_log(session_id: int, limit: int = 20) -> list[dict]:

@@ -472,7 +472,7 @@ def _compute_product_totals(all_receipts: list) -> dict[str, dict]:
     """
     product_totals: dict[str, dict] = {}
     for receipt in all_receipts or []:
-        if receipt.get("status") != "completed":
+        if receipt.get("status") == "voided":
             continue
         for item in receipt.get("items", []):
             name = item["product_name"]
@@ -524,6 +524,8 @@ def _cash_drawer_section(c: dict, currency: str, w: int) -> list[Line]:
     lines.append((_div(w, "-"), "div"))
     lines.append((_right("Expected cash:" if not c["is_open"] else "Expected so far:",
                          _cur(c["expected"], currency), w), "total"))
+    if c.get("cashier_count") is not None:
+        lines.append((_right("Cashier's count:", _cur(c["cashier_count"], currency), w), "normal"))
     if c["counted"] is None:
         if c.get("count_on", True):
             lines.append((_right("Counted cash:", "PENDING" if c["pending"] else "-", w), "normal"))
@@ -549,7 +551,10 @@ def format_session_lines(session: dict, totals: dict, cashier_name: str,
                          voided_receipts: list = None,
                          all_receipts: list = None,
                          width: int | None = None,
-                         cash: dict | None = None) -> list[Line]:
+                         cash: dict | None = None,
+                         money: dict | None = None,
+                         refunds: list = None,
+                         paid_outs: list = None) -> list[Line]:
     """
     cash        — core.cash_drawer.session_cash_summary(); adds a CASH DRAWER section to the
                   full and summary reports (None = the session recorded no float).
@@ -562,6 +567,7 @@ def format_session_lines(session: dict, totals: dict, cashier_name: str,
     """
     w = width if width is not None else get_width()
     lines = _header(biz, w)
+    blind = bool(cash and cash.get("blind"))      # the cashier has not counted yet
 
     titles = {"full": "FULL Z-REPORT", "products": "PRODUCT SUMMARY REPORT",
               "x": "X-REPORT (SESSION STILL OPEN)"}
@@ -605,7 +611,7 @@ def format_session_lines(session: dict, totals: dict, cashier_name: str,
         lines.append((_center("LINE ITEMS", w), "title"))
         lines.append((_div(w, "-"), "div"))
         for receipt in all_receipts:
-            if receipt.get("status") != "completed":
+            if receipt.get("status") == "voided":
                 continue
             lines.append((f"  {receipt['receipt_number']}  {_ts(receipt['created_at'])}", "normal"))
             for item in receipt.get("items", []):
@@ -621,18 +627,60 @@ def format_session_lines(session: dict, totals: dict, cashier_name: str,
     sales    = totals.get("total_sales", 0) or 0
     gct      = totals.get("total_gct", 0) or 0
     discount = totals.get("total_discount", 0) or 0
-    subtotal = sales - gct
-    lines += _right_rows("Subtotal (ex-GCT):", _cur(subtotal, currency), w)
+    paid_back = 0.0
+    if money:
+        sales, gct, paid_back = money["gross"], money["gct_net"], money["refunds"]
+    net = sales - paid_back
+    lines += _right_rows("Subtotal (ex-GCT):", _cur(net - gct, currency), w)
     lines.append((_right("GCT Collected:",     _cur(gct, currency), w), "normal"))
     if discount > 0:
         lines.append((_right("Discounts Given:", f"-{_cur(discount, currency)}", w), "normal"))
     lines.append((_div(w, "-"), "div"))
     lines.append((_right("GROSS SALES:", _cur(sales, currency), w), "total"))
+    if money:
+        lines.append((_right("Refunds:", _signed(-paid_back, currency), w), "normal"))
+        lines.append((_right("NET SALES:", _signed(net, currency), w), "total"))
+        if money.get("exchanges"):
+            lines.append((_right("Exchanges:", str(money["exchanges"]), w), "normal"))
     lines.append((_div(w), "div"))
+
+    money_slip = money and report_type != "products"
+    if money_slip and not blind:
+        lines.append((_center("PAYMENTS", w), "title"))
+        lines.append((_div(w, "-"), "div"))
+        lines.append((_right("Cash sales:", _cur(money["cash"], currency), w), "normal"))
+        lines.append((_right("Card sales:", _cur(money["card"], currency), w), "normal"))
+        lines.append((_div(w), "div"))
+    if money_slip and refunds:
+        lines.append((_center("REFUNDS PAID", w), "title"))
+        lines.append((_div(w, "-"), "div"))
+        for r in refunds:
+            lines += _right_rows(f"  {r['receipt_number']}", _cur(r["amount"], currency), w)
+            detail = [f"Reason: {r['reason'][:30]}"] if r.get("reason") else []
+            if r.get("by_name"):
+                detail.append(f"By: {r['by_name']}")
+            for d in detail:
+                lines += [(f"    {p.lstrip()}", "normal") for p in _wrap(d, max(10, w - 4))]
+        lines.append((_div(w), "div"))
+    if money_slip and paid_outs:
+        lines.append((_center("CASH REMOVED", w), "title"))
+        lines.append((_div(w, "-"), "div"))
+        for p in paid_outs:
+            what = "Safe drop" if p["kind"] == "safe_drop" else "Paid out"
+            lines += _right_rows(f"  {what}", _cur(p["amount"], currency), w)
+            who = f" ({p['recorded_by_name']})" if p.get("recorded_by_name") else ""
+            lines += [(f"    {x.lstrip()}", "normal") for x in _wrap(f"{p['reason']}{who}", max(10, w - 4))]
+        lines.append((_div(w), "div"))
 
     # ── Cash drawer (when the session recorded a float) ─────────────────
     if cash and report_type != "products":
-        lines += _cash_drawer_section(cash, currency, w)
+        if blind:
+            lines.append((_center("CASH DRAWER", w), "title"))
+            lines.append((_div(w, "-"), "div"))
+            lines += [(p, "normal") for p in _wrap("Cash figures are shown after the cashier counts.", w)]
+            lines.append((_div(w), "div"))
+        else:
+            lines += _cash_drawer_section(cash, currency, w)
 
     # ── Product group totals (full report only) ─────────────────────────
     if report_type == "full" and group_totals:
@@ -665,13 +713,25 @@ def format_session_lines(session: dict, totals: dict, cashier_name: str,
             else:                       # narrow paper (e.g. 57 mm): the date goes on its own line
                 lines.append((_right(f"  {v['receipt_number']}", amount, w), "normal"))
                 lines.append((f"    {_ts(v['created_at'])}", "normal"))
+            if v.get("voided_at"):
+                who = f" by {v['voided_by_name']}" if v.get("voided_by_name") else ""
+                lines += [(f"    {p.lstrip()}", "normal")
+                          for p in _wrap(f"Voided {_ts(v['voided_at'])}{who}", max(10, w - 4))]
             if v.get("reason"):         # wrapped, so a long reason can't run off the paper
                 for part in _wrap(f"Reason: {v['reason'][:30]}", max(10, w - 4)):
                     lines.append((f"    {part.lstrip()}", "normal"))
+        lines.append((_right("Total voided:", _cur(sum(v["total"] for v in voided_receipts), currency), w),
+                      "normal"))
         lines.append((_div(w), "div"))
     elif void > 0:
         lines.append((_center(f"({void} voided transaction{'s' if void != 1 else ''} — no details)", w), "normal"))
         lines.append((_div(w), "div"))
+
+    if money and report_type != "products":
+        for role in ("Cashier", "Supervisor"):
+            lines.append(("", "normal"))
+            lines.append((f"{role}: ".ljust(w, "_")[:w], "normal"))
+        lines.append(("", "normal"))
 
     lines.append((_center(f"Printed: {_ts(datetime.now().isoformat())}", w), "normal"))
     lines += _footer(biz, w)

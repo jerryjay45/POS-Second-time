@@ -585,7 +585,7 @@ def get_variant_group_by_id(group_id: int) -> dict | None:
 
 
 def add_variant_group(name: str, cost: float = 0.0, selling_price: float = 0.0,
-                      stock: int = 0,
+                      stock: float = 0,
                       discount_level1_id: int = None, discount_level2_id: int = None) -> int:
     clean = name.strip().upper()
     with _conn() as con:
@@ -1152,7 +1152,7 @@ def describe_packs(products: list[dict]):
                         "LEFT JOIN variant_groups vg ON vg.id = s.variant_group_id "
                         "WHERE s.id = ?", (p["case_product_id"],)).fetchone()
                 if pool:
-                    p["sell_stock"] = int(pool["stock"]) // (qty or 1)   # < 0: oversold
+                    p["sell_stock"] = int(pool["stock"] // (qty or 1))   # < 0: oversold
                 continue
             p["pack_label"] = ""
             if con.execute("SELECT 1 FROM products WHERE is_case = 1 AND case_product_id = ? LIMIT 1",

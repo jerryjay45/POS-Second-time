@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS refunds (
     refund_type     TEXT    NOT NULL CHECK(refund_type IN ('void','partial','full','exchange')),
     reason          TEXT    NOT NULL DEFAULT '',
     amount          REAL    NOT NULL DEFAULT 0.0,  -- computed from refund_items, not caller-supplied
+    paid_session_id INTEGER DEFAULT NULL,  -- soft ref, users.db: the shift that paid it (NULL = the sale's shift)
     created_at      TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
@@ -132,6 +133,9 @@ CREATE INDEX IF NOT EXISTS idx_refund_items_ritem  ON refund_items(receipt_item_
 def init_db():
     with _conn() as con:
         con.executescript(SCHEMA)
+        if "paid_session_id" not in {r[1] for r in con.execute("PRAGMA table_info(refunds)")}:
+            con.execute("ALTER TABLE refunds ADD COLUMN paid_session_id INTEGER DEFAULT NULL")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_refunds_paid_session ON refunds(paid_session_id)")
         con.commit()
 
 
@@ -366,12 +370,12 @@ def _validate_and_price_items(con, requested: list[dict]) -> list[dict]:
 
 
 def _insert_refund(con, receipt_id: int, user_id: int, refund_type: str,
-                   reason: str, priced_items: list[dict]) -> int:
+                   reason: str, priced_items: list[dict], paid_session_id: int = None) -> int:
     total = round(sum(it["line_amount"] for it in priced_items), 2)
     cur = con.execute(
-        """INSERT INTO refunds (receipt_id, user_id, refund_type, reason, amount)
-           VALUES (?,?,?,?,?)""",
-        (receipt_id, user_id, refund_type, reason, total)
+        """INSERT INTO refunds (receipt_id, user_id, refund_type, reason, amount, paid_session_id)
+           VALUES (?,?,?,?,?,?)""",
+        (receipt_id, user_id, refund_type, reason, total, paid_session_id)
     )
     refund_id = cur.lastrowid
     con.executemany(
@@ -388,48 +392,64 @@ def _insert_refund(con, receipt_id: int, user_id: int, refund_type: str,
 
 # ── Void / Refund / Exchange ────────────────────────────────────────────────
 
-def void_receipt(receipt_id: int, user_id: int, reason: str) -> bool:
-    """Void a completed receipt. Automatically builds item-level refund_items
-    for every line on the receipt (a void cancels the whole sale).
+OFFICE_PAID = 0   # paid_session_id of a refund paid from the office / safe: no shift's drawer
 
-    Requests each line's REMAINING unrefunded quantity, not its original
-    quantity — a receipt.status of 'completed' normally means nothing's
-    been refunded yet, but this keeps void_receipt() safe to call even in
-    an edge case where a line was already partially refunded first. Lines
-    with nothing left to void are simply skipped rather than raising.
+
+def may_refund_from_office(user_id: int) -> bool:
+    """Managers always; supervisors when Setup -> Cashier Permissions allows it."""
+    from core.db_config import get_bool
+    from core.db_users import get_user_by_id
+    role = (get_user_by_id(user_id) or {}).get("role")
+    return role == "manager" or (role == "supervisor" and get_bool("supervisor_office_refunds", False))
+
+
+def _check_payer(session_id: int | None, user_id: int) -> None:
+    """A refund is paid by a shift that is still open, or by the office."""
+    if session_id is None:
+        return
+    if session_id == OFFICE_PAID:
+        if not may_refund_from_office(user_id):
+            raise PermissionError("Only a manager can refund from the office / safe.")
+        return
+    from core.db_users import get_session_by_id
+    s = get_session_by_id(session_id)
+    if not s or s["status"] != "open":
+        raise ValueError("That shift is not open. Choose an open shift to pay the refund.")
+
+
+def void_receipt(receipt_id: int, user_id: int, reason: str) -> bool:
+    """Void a completed receipt: the whole sale is cancelled, with a refund_items row for
+    every line.
+
+    Only while the sale's shift is still open, and only if nothing on the receipt has been
+    refunded or exchanged. Otherwise a void would change figures that were already counted;
+    the caller gets a ValueError saying to use a refund.
     """
+    from core.db_users import get_session_by_id
     with _conn() as con:
-        cur = con.execute(
-            "UPDATE receipts SET status='voided' WHERE id=? AND status='completed'",
-            (receipt_id,)
-        )
+        row = con.execute("SELECT session_id, status FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+        if not row or row["status"] != "completed":
+            return False
+        s = get_session_by_id(row["session_id"])
+        if s and s["status"] != "open":
+            raise ValueError("The shift this sale was made in is closed. Use a refund instead.")
+        if con.execute("SELECT 1 FROM refunds WHERE receipt_id = ? LIMIT 1", (receipt_id,)).fetchone():
+            raise ValueError("Part of this receipt was already refunded or exchanged. Refund the rest instead.")
+
+        cur = con.execute("UPDATE receipts SET status='voided' WHERE id=? AND status='completed'",
+                          (receipt_id,))
         if cur.rowcount == 0:
             return False
-
-        lines = con.execute(
-            "SELECT id, quantity FROM receipt_items WHERE receipt_id = ?", (receipt_id,)
-        ).fetchall()
-        requested = []
-        for r in lines:
-            remaining = r["quantity"] - get_refunded_quantity(con, r["id"])
-            if remaining > 0:
-                requested.append({"receipt_item_id": r["id"], "quantity": remaining})
-
-        if not requested:
-            # Nothing left to void (everything already refunded) — still
-            # mark the receipt voided since that update already committed
-            # conceptually; just no new refund_items to add.
-            con.commit()
-            return True
-
-        priced = _validate_and_price_items(con, requested)
-        _insert_refund(con, receipt_id, user_id, "void", reason, priced)
+        requested = [{"receipt_item_id": r["id"], "quantity": r["quantity"]} for r in con.execute(
+            "SELECT id, quantity FROM receipt_items WHERE receipt_id = ?", (receipt_id,)).fetchall()]
+        _insert_refund(con, receipt_id, user_id, "void", reason, _validate_and_price_items(con, requested))
         con.commit()
         return True
 
 
 def refund_receipt(receipt_id: int, user_id: int, reason: str,
-                   items: list[dict], refund_type: str = "partial") -> bool:
+                   items: list[dict], refund_type: str = "partial",
+                   paid_session_id: int = None) -> bool:
     """Refund some or all lines of a completed receipt.
 
     items — list of {receipt_item_id, quantity}. For a full refund, pass
@@ -442,6 +462,7 @@ def refund_receipt(receipt_id: int, user_id: int, reason: str,
     """
     if not items:
         return False
+    _check_payer(paid_session_id, user_id)
     with _conn() as con:
         row = con.execute(
             "SELECT id, status FROM receipts WHERE id = ?", (receipt_id,)
@@ -450,7 +471,7 @@ def refund_receipt(receipt_id: int, user_id: int, reason: str,
             return False
 
         priced = _validate_and_price_items(con, items)
-        _insert_refund(con, receipt_id, user_id, refund_type, reason, priced)
+        _insert_refund(con, receipt_id, user_id, refund_type, reason, priced, paid_session_id)
 
         # Mark fully refunded only when every line has nothing left
         remaining_total = con.execute(
@@ -473,7 +494,7 @@ def refund_receipt(receipt_id: int, user_id: int, reason: str,
 
 
 def exchange_receipt(receipt_id: int, user_id: int, reason: str,
-                     items: list[dict]) -> bool:
+                     items: list[dict], paid_session_id: int = None) -> bool:
     """Record an exchange against a completed receipt.
 
     items — list of {receipt_item_id, quantity, exchange_for_name,
@@ -481,6 +502,7 @@ def exchange_receipt(receipt_id: int, user_id: int, reason: str,
     """
     if not items:
         return False
+    _check_payer(paid_session_id, user_id)
     with _conn() as con:
         row = con.execute(
             "SELECT id FROM receipts WHERE id=? AND status='completed'", (receipt_id,)
@@ -488,7 +510,7 @@ def exchange_receipt(receipt_id: int, user_id: int, reason: str,
         if not row:
             return False
         priced = _validate_and_price_items(con, items)
-        _insert_refund(con, receipt_id, user_id, "exchange", reason, priced)
+        _insert_refund(con, receipt_id, user_id, "exchange", reason, priced, paid_session_id)
         con.commit()
         return True
 
@@ -557,7 +579,7 @@ def session_voided_receipts(session_id: int) -> list[dict]:
     with _conn() as con:
         rows = con.execute(
             """SELECT r.receipt_number, r.total, r.created_at,
-                      rf.reason, rf.created_at AS voided_at
+                      rf.reason, rf.created_at AS voided_at, rf.user_id AS voided_by
                FROM receipts r
                LEFT JOIN refunds rf ON rf.receipt_id = r.id AND rf.refund_type = 'void'
                WHERE r.session_id = ? AND r.status = 'voided'
@@ -574,11 +596,11 @@ def session_totals(session_id: int) -> dict:
         row = con.execute(
             """SELECT
                 COUNT(*)                                        AS transaction_count,
-                COALESCE(SUM(CASE WHEN status='completed'
+                COALESCE(SUM(CASE WHEN status<>'voided'
                               THEN total ELSE 0 END), 0)       AS total_sales,
-                COALESCE(SUM(CASE WHEN status='completed'
+                COALESCE(SUM(CASE WHEN status<>'voided'
                               THEN gct_amount ELSE 0 END), 0)  AS total_gct,
-                COALESCE(SUM(CASE WHEN status='completed'
+                COALESCE(SUM(CASE WHEN status<>'voided'
                               THEN discount_amount ELSE 0 END),0) AS total_discount,
                 COUNT(CASE WHEN status='voided'   THEN 1 END)  AS voided_count,
                 COUNT(CASE WHEN status='refunded' THEN 1 END)  AS refunded_count
@@ -605,7 +627,7 @@ def session_group_totals(session_id: int) -> list[dict]:
                    LEFT JOIN pdb.products p ON p.id = ri.product_id
                    LEFT JOIN pdb.groups g ON g.id = p.group_id
                    WHERE r.session_id = ?
-                     AND r.status = 'completed'
+                     AND r.status <> 'voided'
                    GROUP BY g.id, g.name
                    ORDER BY total_sales DESC""",
                 (session_id,)
@@ -618,15 +640,61 @@ def session_group_totals(session_id: int) -> list[dict]:
 # ── Session dashboard queries (Reports tab) ─────────────────────────────────
 # Read-only helpers; none of the functions above are changed.
 
-def session_tender_summary(session_id: int) -> dict:
-    """Cash / card split for the completed receipts in a session.
+def session_refunds(session_id: int) -> list[dict]:
+    """Full and partial refunds PAID BY this shift, oldest first, each with the cash and GCT
+    part of it. A refund with no paying shift recorded (made before that was kept) belongs to
+    the shift the sale was rung in. Exchanges move no recorded money and are not included."""
+    with _conn() as con:
+        rows = con.execute(
+            """SELECT rf.id, r.receipt_number, rf.refund_type, rf.amount, rf.reason, rf.created_at,
+                      rf.user_id, r.payment_method, r.total, r.card_amount,
+                      COALESCE((SELECT SUM(ri.gct_amount * rfi.quantity / ri.quantity)
+                                  FROM refund_items rfi JOIN receipt_items ri ON ri.id = rfi.receipt_item_id
+                                 WHERE rfi.refund_id = rf.id), 0) AS gct
+               FROM refunds rf JOIN receipts r ON r.id = rf.receipt_id
+               WHERE r.status <> 'voided' AND rf.refund_type IN ('partial', 'full')
+                 AND (rf.paid_session_id = ? OR (rf.paid_session_id IS NULL AND r.session_id = ?))
+               ORDER BY rf.id""",
+            (session_id, session_id)
+        ).fetchall()
+    return [dict(r, cash=_cash_part(r)) for r in map(dict, rows)]
 
-    Split payments contribute card_amount to card and the remainder to cash.
-    `refunds` counts only money returned on receipts that are still
-    'completed' (partial refunds / exchanges): a fully refunded receipt is
-    already excluded from the gross figures, so subtracting it again would
-    double-count.
-    """
+
+def _cash_part(row: dict) -> float:
+    """Cash sale: all cash. Split sale: in the proportion it was paid. Card sale: none."""
+    if row["payment_method"] == "cash":
+        return row["amount"]
+    if row["payment_method"] == "split" and row["total"] > 0:
+        return row["amount"] * (row["total"] - (row["card_amount"] or 0)) / row["total"]
+    return 0.0
+
+
+def office_refunds(day: str = None) -> list[dict]:
+    """Refunds paid from the office / safe, oldest first; `day` is YYYY-MM-DD (None = all)."""
+    with _conn() as con:
+        rows = con.execute(
+            """SELECT rf.id, r.receipt_number, rf.amount, rf.reason, rf.created_at, rf.user_id,
+                      r.payment_method, r.total, r.card_amount
+               FROM refunds rf JOIN receipts r ON r.id = rf.receipt_id
+               WHERE rf.paid_session_id = ? AND rf.refund_type IN ('partial', 'full')
+                 AND (? IS NULL OR date(rf.created_at) = ?)
+               ORDER BY rf.id""",
+            (OFFICE_PAID, day, day)).fetchall()
+    return [dict(r, cash=_cash_part(r)) for r in map(dict, rows)]
+
+
+def session_exchange_count(session_id: int) -> int:
+    with _conn() as con:
+        return con.execute(
+            """SELECT COUNT(*) FROM refunds rf JOIN receipts r ON r.id = rf.receipt_id
+               WHERE rf.refund_type = 'exchange'
+                 AND (rf.paid_session_id = ? OR (rf.paid_session_id IS NULL AND r.session_id = ?))""",
+            (session_id, session_id)).fetchone()[0]
+
+
+def session_tender_summary(session_id: int) -> dict:
+    """Cash / card split of this shift's sales (voids left out; a split sale puts card_amount
+    on card and the rest on cash), the refunds this shift paid, and what is left."""
     with _conn() as con:
         r = con.execute(
             """SELECT
@@ -639,20 +707,30 @@ def session_tender_summary(session_id: int) -> dict:
                      WHEN 'card'  THEN total
                      WHEN 'split' THEN COALESCE(card_amount, 0)
                      ELSE 0 END), 0) AS card
-               FROM receipts WHERE session_id = ? AND status = 'completed'""",
+               FROM receipts WHERE session_id = ? AND status <> 'voided'""",
             (session_id,)
         ).fetchone()
-        refunds = con.execute(
-            """SELECT COALESCE(SUM(rf.amount), 0) AS amt
-               FROM refunds rf JOIN receipts r ON r.id = rf.receipt_id
-               WHERE r.session_id = ? AND r.status = 'completed'
-                 AND rf.refund_type != 'void'""",
-            (session_id,)
-        ).fetchone()["amt"]
     out = dict(r)
-    out["refunds"] = refunds
-    out["net"] = out["collected"] - refunds
+    out["refunds"] = round(sum(x["amount"] for x in session_refunds(session_id)), 2)
+    out["net"] = round(out["collected"] - out["refunds"], 2)
     return out
+
+
+def session_money(session_id: int) -> dict:
+    """The figures the slip and the Reports screen share."""
+    totals = session_totals(session_id)
+    tender = session_tender_summary(session_id)
+    refunds = session_refunds(session_id)
+    return {
+        "gross":     round(totals["total_sales"], 2),
+        "refunds":   tender["refunds"],
+        "net":       tender["net"],
+        "gct_net":   round(totals["total_gct"] - sum(x["gct"] for x in refunds), 2),
+        "discounts": round(totals["total_discount"], 2),
+        "cash":      round(tender["cash"], 2),
+        "card":      round(tender["card"], 2),
+        "exchanges": session_exchange_count(session_id),
+    }
 
 
 def session_hourly_sales(session_id: int) -> list[dict]:
@@ -661,7 +739,7 @@ def session_hourly_sales(session_id: int) -> list[dict]:
         rows = con.execute(
             """SELECT CAST(strftime('%H', created_at) AS INTEGER) AS hour,
                       COALESCE(SUM(total), 0) AS sales, COUNT(*) AS txns
-               FROM receipts WHERE session_id = ? AND status = 'completed'
+               FROM receipts WHERE session_id = ? AND status <> 'voided'
                GROUP BY hour ORDER BY hour""",
             (session_id,)
         ).fetchall()
@@ -676,7 +754,7 @@ def session_top_items(session_id: int, limit: int = 5) -> list[dict]:
                       SUM(ri.quantity)   AS qty,
                       SUM(ri.line_total) AS amount
                FROM receipt_items ri JOIN receipts r ON r.id = ri.receipt_id
-               WHERE r.session_id = ? AND r.status = 'completed'
+               WHERE r.session_id = ? AND r.status <> 'voided'
                GROUP BY ri.product_name
                ORDER BY qty DESC, amount DESC LIMIT ?""",
             (session_id, limit)
@@ -685,54 +763,25 @@ def session_top_items(session_id: int, limit: int = 5) -> list[dict]:
 
 
 def session_voids_refunds(session_id: int, limit: int = 6) -> dict:
-    """Voids and refunds in a session: counts, amounts and the latest few."""
+    """Voids of this shift's sales and refunds it paid: counts, amounts and the latest few."""
     with _conn() as con:
-        rows = con.execute(
-            """SELECT r.receipt_number, rf.refund_type, rf.amount, rf.reason,
-                      rf.created_at,
-                      CASE WHEN rf.refund_type = 'void' THEN r.total
-                           ELSE rf.amount END AS value
+        voids = [dict(r) for r in con.execute(
+            """SELECT r.receipt_number, rf.refund_type, rf.amount, rf.reason, rf.created_at, r.total AS value
                FROM refunds rf JOIN receipts r ON r.id = rf.receipt_id
-               WHERE r.session_id = ?
-               ORDER BY rf.created_at DESC""",
-            (session_id,)
-        ).fetchall()
-    rows = [dict(r) for r in rows]
-    voids   = [r for r in rows if r["refund_type"] == "void"]
-    refunds = [r for r in rows if r["refund_type"] != "void"]
+               WHERE r.session_id = ? AND rf.refund_type = 'void'""", (session_id,)).fetchall()]
+    refunds = [dict(x, value=x["amount"]) for x in session_refunds(session_id)]
     return {
         "void_count":   len(voids),
         "void_amount":  sum(r["value"] for r in voids),
         "refund_count": len(refunds),
         "refund_amount": sum(r["value"] for r in refunds),
-        "recent": rows[:limit],
+        "recent": sorted(voids + refunds, key=lambda r: r["created_at"], reverse=True)[:limit],
     }
 
 
 def session_cash_refunds(session_id: int) -> float:
-    """Cash handed back to customers for partial refunds on this session's receipts.
-
-    Only receipts that are still 'completed' count: a fully refunded or voided receipt is
-    already left out of the session's cash sales, so subtracting it again would count it
-    twice. A cash sale's refund is all cash; a split sale's refund is split in the same
-    proportion as the sale was paid; card sales never touch the drawer. Exchanges move no
-    recorded cash and are not counted. Like every session report here, a refund belongs to
-    the session the ORIGINAL sale was rung in.
-    """
-    with _conn() as con:
-        v = con.execute(
-            """SELECT COALESCE(SUM(CASE r.payment_method
-                        WHEN 'cash'  THEN rf.amount
-                        WHEN 'split' THEN CASE WHEN r.total > 0
-                                               THEN rf.amount * (r.total - COALESCE(r.card_amount, 0)) / r.total
-                                               ELSE 0 END
-                        ELSE 0 END), 0) AS cash_out
-               FROM refunds rf JOIN receipts r ON r.id = rf.receipt_id
-               WHERE r.session_id = ? AND r.status = 'completed'
-                 AND rf.refund_type IN ('partial', 'full')""",
-            (session_id,)
-        ).fetchone()["cash_out"]
-    return round(v or 0.0, 2)
+    """Cash this shift handed back to customers."""
+    return round(sum(x["cash"] for x in session_refunds(session_id)), 2)
 
 
 def _cash_summary_for(session_id: int):
@@ -747,6 +796,7 @@ def session_dashboard_data(session_id: int) -> dict:
     return {
         "totals": session_totals(session_id),
         "tender": session_tender_summary(session_id),
+        "money":  session_money(session_id),
         "groups": session_group_totals(session_id),
         "hourly": session_hourly_sales(session_id),
         "top":    session_top_items(session_id),

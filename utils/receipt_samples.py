@@ -82,6 +82,14 @@ def sample_session_totals(receipts: list[dict], voided: list[dict]) -> dict:
             "total_discount": sum(r["discount_amount"] for r in receipts)}
 
 
+def sample_money(receipts: list[dict]) -> dict:
+    gross = sum(r["total"] for r in receipts)
+    card = sum(r["total"] for r in receipts if r["payment_method"] == "card")
+    return {"gross": gross, "refunds": 500.0, "net": gross - 500.0,
+            "gct_net": sum(r["gct_amount"] for r in receipts), "discounts": 0.0,
+            "cash": gross - card, "card": card, "exchanges": 0}
+
+
 def sample_group_totals(receipts: list[dict]) -> list[dict]:
     groups: dict[str, dict] = {}
     for r in receipts:
@@ -121,6 +129,11 @@ def preview_lines(kind: str, biz: dict | None = None, currency: str = "$"):
             opened_by="SAMPLE SUPERVISOR", closed_by="SAMPLE SUPERVISOR", currency=currency,
             report_type=rtype, group_totals=sample_group_totals(receipts),
             voided_receipts=voided,
+            money=sample_money(receipts),
+            refunds=[{"receipt_number": "01-0001", "amount": 500.0, "reason": "Damaged item",
+                      "by_name": "SAMPLE SUPERVISOR"}],
+            paid_outs=[{"kind": "paid_out", "amount": 300.0, "reason": "Ice",
+                        "recorded_by_name": "SAMPLE SUPERVISOR"}],
             all_receipts=receipts if rtype in ("full", "products") else None)
     if kind == "void":
         return rf.format_void_lines(r, b, voided_by="SAMPLE SUPERVISOR",

@@ -42,29 +42,37 @@ def _refund_half(receipt, by):
     K.refund_receipt(receipt["id"], by, "returned", [{"receipt_item_id": it["id"], "quantity": 1}], "partial")
 
 
+def _untracked(cashier):
+    sid = U.open_session(cashier)
+    with U._conn() as con:
+        con.execute("UPDATE sessions SET float_amount = NULL WHERE id = ?", (sid,))
+        con.commit()
+    return sid
+
+
 class OpenSessionFloat(unittest.TestCase):
     def setUp(self):
-        C.set_many({"cash_drawer_enabled": "0", "cash_drawer_float": "0"})
+        C.set_many({"cash_drawer_float": "0"})
 
     def test_migration_added_columns(self):
         with U._conn() as con:
             cols = {r[1] for r in con.execute("PRAGMA table_info(sessions)")}
         self.assertTrue({"float_amount", "counted_cash", "counted_by", "counted_at"} <= cols)
 
-    def test_tracking_off_records_no_float(self):
+    def test_no_float_is_recorded_as_zero(self):
         s = U.get_session_by_id(U.open_session(_user("cashier")))
-        self.assertIsNone(s["float_amount"])
-        self.assertIsNone(CD.session_cash_summary(s))
+        self.assertEqual(s["float_amount"], 0.0)
+        self.assertEqual(CD.session_cash_summary(s)["expected"], 0)
 
     def test_standard_float_is_saved_on_the_session(self):
-        C.set_many({"cash_drawer_enabled": "1", "cash_drawer_float": "100"})
+        C.set_many({"cash_drawer_count_by": "supervisor", "cash_drawer_float": "100"})
         sid = U.open_session(_user("cashier"))
         C.set_many({"cash_drawer_float": "150"})                      # change the standard later
         self.assertEqual(U.get_session_by_id(sid)["float_amount"], 100.0)   # old session unchanged
         self.assertEqual(U.get_session_by_id(U.open_session(_user("cashier")))["float_amount"], 150.0)
 
     def test_per_session_override_and_no_float(self):
-        C.set_many({"cash_drawer_enabled": "1", "cash_drawer_float": "100"})
+        C.set_many({"cash_drawer_count_by": "supervisor", "cash_drawer_float": "100"})
         self.assertEqual(U.get_session_by_id(U.open_session(_user("cashier"), float_amount=40))["float_amount"], 40.0)
         self.assertEqual(U.get_session_by_id(U.open_session(_user("cashier"), float_amount=0))["float_amount"], 0.0)
 
@@ -75,7 +83,7 @@ class OpenSessionFloat(unittest.TestCase):
 
 class ExpectedCash(unittest.TestCase):
     def setUp(self):
-        C.set_many({"cash_drawer_enabled": "1", "cash_drawer_float": "100"})
+        C.set_many({"cash_drawer_count_by": "supervisor", "cash_drawer_float": "100"})
         self.cashier, self.sup = _user("cashier"), _user("supervisor")
         self.sid = U.open_session(self.cashier, opened_by=self.sup)
 
@@ -116,7 +124,7 @@ class ExpectedCash(unittest.TestCase):
         K.refund_receipt(r["id"], self.sup, "all back", [{"receipt_item_id": it["id"], "quantity": 1}], "full")
         self.assertEqual(K.get_receipt_by_id(r["id"])["status"], "refunded")
         s = self.summary()
-        self.assertEqual((s["cash_sales"], s["cash_refunds"], s["expected"]), (0, 0, 100))
+        self.assertEqual((s["cash_sales"], s["cash_refunds"], s["expected"]), (60, 60, 100))
 
     def test_matches_dashboard_cash_line(self):
         _sale(self.cashier, self.sid, 110, "cash")
@@ -129,7 +137,7 @@ class ExpectedCash(unittest.TestCase):
 
 class CountAndPermissions(unittest.TestCase):
     def setUp(self):
-        C.set_many({"cash_drawer_enabled": "1", "cash_drawer_float": "100"})
+        C.set_many({"cash_drawer_count_by": "supervisor", "cash_drawer_float": "100"})
         self.cashier, self.sup, self.mgr = _user("cashier"), _user("supervisor"), _user("manager")
         self.sid = U.open_session(self.cashier)
         _sale(self.cashier, self.sid, 50, "cash")                   # expected = 150
@@ -205,8 +213,7 @@ class CountAndPermissions(unittest.TestCase):
                 U.set_session_count(self.sid, bad, self.sup)
 
     def test_untracked_session_cannot_be_counted(self):
-        C.set_many({"cash_drawer_enabled": "0"})
-        sid = U.open_session(_user("cashier"))
+        sid = _untracked(_user("cashier"))           # opened by an older version, tracking off
         U.close_session(sid, 0, closed_by=self.sup)
         with self.assertRaises(ValueError):
             U.set_session_count(sid, 10, self.sup)

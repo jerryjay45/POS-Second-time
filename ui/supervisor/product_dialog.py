@@ -17,6 +17,7 @@ Usage:
 import sqlite3
 
 from utils.quantity import clean_qty
+from ui.shared.qty_spinbox import QtySpinBox
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QComboBox, QCheckBox, QFrame, QWidget, QMessageBox,
@@ -483,9 +484,8 @@ class ProductDialog(QDialog):
         self.pool_stock_lbl.setWordWrap(True)
         m2_right.addWidget(self.pool_stock_lbl)
         m2_restock_row = QHBoxLayout(); m2_restock_row.setSpacing(6)
-        self.pool_restock_qty = QSpinBox()
-        self.pool_restock_qty.setMinimum(1); self.pool_restock_qty.setMaximum(9999)
-        self.pool_restock_qty.setStyleSheet(self._input_style())
+        self.pool_restock_qty = QtySpinBox()
+        self.pool_restock_qty.setStyleSheet("QDoubleSpinBox{padding:0 6px;}")
         m2_restock_row.addWidget(self.pool_restock_qty, stretch=1)
         self.pool_restock_add_btn = QPushButton("＋  Add Stock")
         self.pool_restock_add_btn.setFixedHeight(30); self.pool_restock_add_btn.setEnabled(False)
@@ -540,9 +540,8 @@ class ProductDialog(QDialog):
         sl.addWidget(self.stock_current_lbl)
 
         adj_row = QHBoxLayout(); adj_row.setSpacing(8)
-        self.stock_qty = QSpinBox(); self.stock_qty.setMinimum(1); self.stock_qty.setMaximum(99999)
-        self.stock_qty.setValue(1); self.stock_qty.setFixedHeight(34)
-        self.stock_qty.setStyleSheet(self._input_style())
+        self.stock_qty = QtySpinBox(maximum=99999); self.stock_qty.setFixedHeight(34)
+        self.stock_qty.setStyleSheet("QDoubleSpinBox{padding:0 6px;}")
         self.stock_reason = QComboBox(); self.stock_reason.setFixedHeight(34)
         self.stock_reason.setStyleSheet(self._combo_style())
         for r in ["Restock", "Damaged", "Correction", "Other"]:
@@ -957,7 +956,7 @@ class ProductDialog(QDialog):
 
     def _stock_add(self):
         if not self._editing_product_id: return
-        qty    = self.stock_qty.value()
+        qty    = clean_qty(self.stock_qty.value())
         reason = self.stock_reason.currentText()
         adjust_stock(self._editing_product_id, qty, reason, self.user["id"])
         p = get_product_by_id(self._editing_product_id)
@@ -967,7 +966,7 @@ class ProductDialog(QDialog):
 
     def _stock_remove(self):
         if not self._editing_product_id: return
-        qty    = self.stock_qty.value()
+        qty    = clean_qty(self.stock_qty.value())
         reason = self.stock_reason.currentText()
         adjust_stock(self._editing_product_id, -qty, reason, self.user["id"])
         p = get_product_by_id(self._editing_product_id)
@@ -1416,8 +1415,8 @@ class ProductDialog(QDialog):
         price_edit = QLineEdit("0.00"); price_edit.setStyleSheet(self._input_style()); price_edit.setFixedHeight(34)
         lay.addWidget(price_edit)
         lay.addWidget(QLabel("Starting Stock (units)"))
-        stock_spin = QSpinBox(); stock_spin.setMinimum(0); stock_spin.setMaximum(999999)
-        stock_spin.setStyleSheet(self._input_style()); stock_spin.setFixedHeight(34)
+        stock_spin = QtySpinBox(minimum=0, maximum=999999, value=0); stock_spin.setFixedHeight(34)
+        stock_spin.setStyleSheet("QDoubleSpinBox{padding:0 6px;}")
         lay.addWidget(stock_spin)
         btn_row = QHBoxLayout()
         cancel_btn = QPushButton("Cancel"); cancel_btn.clicked.connect(dlg.reject)
@@ -1436,7 +1435,7 @@ class ProductDialog(QDialog):
             QMessageBox.warning(self, "Invalid", "Enter valid cost and price values."); return
         try:
             new_id = add_variant_group(
-                name, cost=cost, selling_price=price, stock=stock_spin.value()
+                name, cost=cost, selling_price=price, stock=clean_qty(stock_spin.value())
             )
         except ValueError as e:
             QMessageBox.warning(self, "Name Already Exists", str(e))
@@ -1449,7 +1448,7 @@ class ProductDialog(QDialog):
     def _case_variant_group_restock_add(self):
         gid = self.f_case_variant_group_combo.selected_id()
         if not gid: return
-        qty = self.pool_restock_qty.value()
+        qty = clean_qty(self.pool_restock_qty.value())
         adjust_variant_group_stock(gid, qty, "Restock", self.user["id"])
         self._on_case_variant_group_changed()
         self.pool_restock_feedback.setStyleSheet(f"color:{GREEN};font-size:10px;font-weight:600;")
@@ -1458,7 +1457,7 @@ class ProductDialog(QDialog):
     def _case_variant_group_restock_remove(self):
         gid = self.f_case_variant_group_combo.selected_id()
         if not gid: return
-        qty = self.pool_restock_qty.value()
+        qty = clean_qty(self.pool_restock_qty.value())
         adjust_variant_group_stock(gid, -qty, "Correction", self.user["id"])
         self._on_case_variant_group_changed()
         self.pool_restock_feedback.setStyleSheet(f"color:{AMBER_TEXT_ON_LIGHT};font-size:10px;font-weight:600;")

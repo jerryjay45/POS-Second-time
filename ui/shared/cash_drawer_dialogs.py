@@ -1,9 +1,11 @@
 """
 ui/shared/cash_drawer_dialogs.py — the two small dialogs of the cash drawer feature.
 
-  OpenFloatDialog   asked when a supervisor/manager opens a session by hand (the
-                    "require a session" setting is on): the standard float is pre-filled.
-                    Sessions that open automatically at login just take the standard float.
+  OpenFloatDialog   asked when a supervisor/manager opens a session by hand and the shop
+                    uses a float: the standard float is pre-filled.
+  confirm_float()   the person on the till agrees the float of a session nobody checked.
+  cashier_count()   end of shift with "Counted by: Cashier": the blind count, then a
+                    supervisor/manager confirms or corrects it.
   CashDrawerDialog  one place for a session's cash: expected cash, change the float,
                     enter / correct the counted total, and the history of changes.
 
@@ -24,6 +26,7 @@ from core.db_config import get as cfg_get
 from core.db_users import (
     get_session_by_id, set_session_float, set_session_count, get_cash_log,
     add_paid_out, void_paid_out, get_paid_outs, get_drawer_opens,
+    confirm_session_float, set_cashier_count,
 )
 from ui.shared.checkbox import make_checkbox
 from ui.shared.theme import (
@@ -124,6 +127,126 @@ class OpenFloatDialog(QDialog):
     @property
     def float_amount(self) -> float:
         return 0.0 if self.none_cb.isChecked() else round(self.spin.value(), 2)
+
+
+# ── Confirming the float on the till ────────────────────────────────────────
+
+class ConfirmFloatDialog(QDialog):
+    """`choice` is "match", "change" (call a supervisor) or None (dismissed: asked again)."""
+
+    def __init__(self, parent, amount: float):
+        super().__init__(parent)
+        self.setWindowTitle("Check the float")
+        self.setMinimumWidth(380)
+        self.setStyleSheet(f"background:{WHITE};")
+        self.choice = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(10)
+        lay.addWidget(_label("Count the float in the drawer", size=14, bold=True))
+        lay.addWidget(_label(format_currency(amount), size=26, bold=True))
+        lay.addWidget(_label("If the drawer holds a different amount, call a supervisor before selling.",
+                             size=11, color=MUTED, wrap=True))
+        row = QHBoxLayout()
+        row.addStretch()
+        other, ok = _btn("Call supervisor"), _btn("It matches", primary=True)
+        other.setAutoDefault(False)
+        ok.setAutoDefault(False)          # a scanner's Enter must not confirm it
+        other.clicked.connect(lambda: self._pick("change"))
+        ok.clicked.connect(lambda: self._pick("match"))
+        row.addWidget(other)
+        row.addWidget(ok)
+        lay.addLayout(row)
+
+    def _pick(self, choice: str):
+        self.choice = choice
+        self.accept()
+
+
+def confirm_float(parent, session: dict, cashier_id: int) -> bool:
+    """Ask about an unconfirmed float. True once it is confirmed or changed."""
+    dlg = ConfirmFloatDialog(parent, session["float_amount"])
+    dlg.exec()
+    if dlg.choice == "match":
+        confirm_session_float(session["id"], cashier_id)
+        return True
+    if dlg.choice != "change":
+        return False
+    from ui.shared.drawer_auth_dialog import DrawerAuthDialog
+    from ui.shared.supervisor_tools_dialog import CashEntryDialog
+    auth = DrawerAuthDialog(parent=parent, title="Change the float",
+                            message="A supervisor or manager must sign in to change the float.",
+                            button_text="Continue")
+    if not auth.exec():
+        return False
+    entry = CashEntryDialog(parent, "float", session["float_amount"])
+    if not entry.exec():
+        return False
+    try:
+        set_session_float(session["id"], entry.amount, auth.authorized_user["id"])
+    except (ValueError, PermissionError) as e:
+        QMessageBox.warning(parent, "Cash drawer", str(e))
+        return False
+    confirm_session_float(session["id"], auth.authorized_user["id"])
+    return True
+
+
+# ── The cashier's own count ─────────────────────────────────────────────────
+
+class CashierCountDialog(QDialog):
+    """Blind: shows nothing about what should be in the drawer."""
+
+    def __init__(self, parent, session_id: int, cashier_id: int):
+        super().__init__(parent)
+        self._sid, self._cashier = session_id, cashier_id
+        self.setWindowTitle("Count your drawer")
+        self.setMinimumWidth(380)
+        self.setStyleSheet(f"background:{WHITE};")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(10)
+        lay.addWidget(_label("Count your drawer", size=14, bold=True))
+        lay.addWidget(_label("Enter all the cash in the drawer, float included. It can't be changed "
+                             "after you save it.", size=11, color=LABEL_TEXT, wrap=True))
+        self.spin = _spin()
+        self.spin.setSpecialValueText(" ")            # starts blank, so 0 is never saved by accident
+        self.spin.setMinimum(-0.01)
+        self.spin.setValue(-0.01)
+        lay.addWidget(self.spin)
+        row = QHBoxLayout()
+        row.addStretch()
+        later, save = _btn("Count later"), _btn("Save count", primary=True)
+        later.setAutoDefault(False)
+        later.clicked.connect(self.reject)
+        save.clicked.connect(self._save)
+        row.addWidget(later)
+        row.addWidget(save)
+        lay.addLayout(row)
+        self.spin.setFocus()
+
+    def _save(self):
+        if self.spin.value() < 0:
+            QMessageBox.warning(self, "Count your drawer", "Enter the amount you counted.")
+            return
+        try:
+            set_cashier_count(self._sid, self.spin.value(), self._cashier)
+        except (ValueError, PermissionError) as e:
+            QMessageBox.warning(self, "Count your drawer", str(e))
+            return
+        self.accept()
+
+
+def cashier_count(parent, session_id: int, cashier_id: int) -> None:
+    """The blind count, then a supervisor/manager confirms it. Either step can be left for
+    later: the count stays pending and can be entered from Reports."""
+    if not CashierCountDialog(parent, session_id, cashier_id).exec():
+        return
+    from ui.shared.drawer_auth_dialog import DrawerAuthDialog
+    auth = DrawerAuthDialog(parent=parent, title="Confirm the count",
+                            message="Count saved. A supervisor or manager must sign in to confirm it.",
+                            button_text="Continue")
+    if auth.exec():
+        CashDrawerDialog(parent, session_id, auth.authorized_user, focus_count=True).exec()
 
 
 # ── A session's cash ────────────────────────────────────────────────────────
@@ -278,6 +401,8 @@ class CashDrawerDialog(QDialog):
             if summary["safe_drops"]:
                 self._row("Safe drops", money(-summary["safe_drops"]), color=RED)
             self._row("Expected cash" + (" so far" if is_open else ""), money(summary["expected"]), bold=True)
+            if summary["cashier_count"] is not None:
+                self._row("Cashier's count", money(summary["cashier_count"]))
             if summary["counted"] is not None:
                 self._row("Counted cash", money(summary["counted"]), bold=True)
             v = summary["variance"]
@@ -305,9 +430,13 @@ class CashDrawerDialog(QDialog):
                      and (counted is None or self._role == "manager"))
         self.count_spin.setEnabled(can_count)
         self.count_btn.setEnabled(can_count)
-        self.count_btn.setText("Correct count" if counted is not None else "Save count")
+        own = None if summary is None else summary["cashier_count"]
+        self.count_btn.setText("Correct count" if counted is not None
+                               else "Confirm count" if own is not None else "Save count")
         if counted is not None:
             self.count_spin.setValue(counted)
+        elif own is not None:
+            self.count_spin.setValue(own)
         if summary is None:
             note = "There is no expected cash to count against."
         elif is_open:
@@ -317,6 +446,8 @@ class CashDrawerDialog(QDialog):
         elif counted is not None:
             note = (f"Counted by {summary['counted_by'] or 'unknown'} · {str(summary['counted_at'])[:16]}. "
                     "A correction keeps the old value in the list below.")
+        elif own is not None:
+            note = "The cashier's figure is filled in. Confirm it, or change it to what you counted."
         else:
             note = "Count the drawer and enter the total now, or come back later: it stays pending."
         self.count_note.setText(note)

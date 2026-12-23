@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFrame, QTabWidget, QTableWidget, QTableWidgetItem,
     QHeaderView, QLineEdit, QComboBox, QCheckBox, QAbstractItemView,
-    QMessageBox, QSplitter, QSpinBox, QDialog, QRadioButton,
+    QMessageBox, QInputDialog, QSplitter, QSpinBox, QDialog, QRadioButton,
 )
 from PyQt6.QtCore  import Qt, QTimer, QDateTime, pyqtSignal
 from PyQt6.QtGui   import QColor
@@ -444,6 +444,9 @@ class SupervisorWindow(BaseWindow):
         self.rpt_cashier_list.setStyleSheet(self._table_style())
         self.rpt_cashier_list.selectionModel().selectionChanged.connect(self._rpt_on_cashier_selected)
         ll.addWidget(self.rpt_cashier_list, stretch=1)
+        office_btn = self._outline_btn("🏦  Office refunds…")
+        office_btn.clicked.connect(self._rpt_office_refunds)
+        ll.addWidget(office_btn)
 
         # Right: header row + dashboard
         right = QFrame()
@@ -599,9 +602,7 @@ class SupervisorWindow(BaseWindow):
         self.rpt_close_btn.setVisible(is_open)
         self.rpt_open_btn.setVisible(has_cashier and not is_open and not self._rpt_viewing_history)
         self.rpt_print_btn.setEnabled(session is not None)
-        # Cash: for sessions that recorded a float, or any session while tracking is on (to set one)
-        from core.cash_drawer import enabled as cash_enabled
-        self.rpt_cash_btn.setVisible(bool(session) and (session.get("float_amount") is not None or cash_enabled()))
+        self.rpt_cash_btn.setVisible(bool(session))
         self.rpt_history_btn.setEnabled(has_cashier)
         self.rpt_refresh_btn.setEnabled(has_cashier)
         self.rpt_back_btn.setVisible(self._rpt_viewing_history)
@@ -619,6 +620,10 @@ class SupervisorWindow(BaseWindow):
         if 0 <= i < len(ids):
             self._rpt_viewing_history = i != 0
             self._rpt_show_session(ids[i])
+
+    def _rpt_office_refunds(self):
+        from ui.shared.office_refunds_dialog import OfficeRefundsDialog
+        OfficeRefundsDialog(self, self._input_style(), self._table_style()).exec()
 
     def _rpt_open_history(self):
         from ui.shared.session_dashboard import SessionHistoryDialog
@@ -647,9 +652,9 @@ class SupervisorWindow(BaseWindow):
                 "This cashier already has an open session.\n"
                 "Close it before opening a new one.")
             return
-        float_amount = None                      # None = the standard float (or none when tracking is off)
-        from core.cash_drawer import enabled as cash_enabled
-        if cash_enabled():
+        float_amount = None                      # None = the standard float (0 = no float)
+        from core.cash_drawer import standard_float
+        if standard_float() > 0:
             from ui.shared.cash_drawer_dialogs import OpenFloatDialog
             dlg = OpenFloatDialog(self, getattr(self, "_rpt_cashier_name", ""))
             if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -686,8 +691,9 @@ class SupervisorWindow(BaseWindow):
             # Cash drawer: the drawer is counted when the shift ends, so offer the count now.
             # Closing the dialog leaves it pending; it can be entered later from the Cash button.
             fresh = get_session_by_id(self._rpt_selected_session_id)
-            from core.cash_drawer import count_enabled
-            if fresh and fresh.get("float_amount") is not None and count_enabled():
+            from core.cash_drawer import count_by
+            # With cashier counting, the till asks the cashier; nothing is shown here first.
+            if fresh and fresh.get("float_amount") is not None and count_by() == "supervisor":
                 self._rpt_cash_dialog(focus_count=True)
             return
         self._rpt_refresh()
@@ -1314,9 +1320,12 @@ class SupervisorWindow(BaseWindow):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply != QMessageBox.StandardButton.Yes: return
         rtype = "partial" if is_partial else "full"
+        shift = self._vr_pick_shift()
+        if shift is None: return
         try:
-            ok = refund_receipt(self._vr_selected_tx_id, self.user["id"], reason, items, refund_type=rtype)
-        except ValueError as e:
+            ok = refund_receipt(self._vr_selected_tx_id, self.user["id"], reason, items, refund_type=rtype,
+                                paid_session_id=shift)
+        except (ValueError, PermissionError) as e:
             # Reconciliation check caught an over-refund — e.g. two supervisors
             # working the same receipt at once. Surface it plainly and refresh
             # so the quantities shown reflect what's actually still refundable.
@@ -1352,6 +1361,24 @@ class SupervisorWindow(BaseWindow):
             if stock_msg:
                 QMessageBox.warning(self, "Stock Not Updated", stock_msg)
         else: QMessageBox.critical(self, "Failed", "Could not process refund.")
+
+    def _vr_pick_shift(self):
+        """Who pays this refund: an open shift's id, or OFFICE_PAID. None = stop."""
+        from core.db_checkout import OFFICE_PAID, may_refund_from_office
+        from core.db_users import session_label
+        shifts = get_sessions(status="open")
+        ids    = [s["id"] for s in shifts]
+        labels = [f"{s['full_name']}  ·  {session_label(s)}" for s in shifts]
+        if may_refund_from_office(self.user["id"]):
+            ids.append(OFFICE_PAID); labels.append("Office / safe (no drawer)")
+        if not ids:
+            QMessageBox.warning(self, "No Open Shift",
+                "A refund is paid by an open shift, and none is open.\nOpen a shift first, or ask "
+                "a manager to refund from the office.")
+            return None
+        choice, ok = QInputDialog.getItem(
+            self, "Refund Paid From", "Where is the refund money coming from?", labels, 0, False)
+        return ids[labels.index(choice)] if ok else None
 
     def _vr_restore_stock(self, lines: list, what: str):
         """Put stock back after a void/refund that is ALREADY recorded.
