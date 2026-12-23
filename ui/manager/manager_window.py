@@ -469,8 +469,8 @@ class ManagerWindow(SupervisorWindow):
         lbl = QLabel("Threshold:"); lbl.setStyleSheet(f"color:{LABEL_TEXT};font-size:12px;")
         self.perm_low_stock_threshold = QSpinBox()
         self.perm_low_stock_threshold.setRange(1, 999); self.perm_low_stock_threshold.setValue(5)
-        self.perm_low_stock_threshold.setFixedSize(70, 28)
-        self.perm_low_stock_threshold.setStyleSheet(self._input_style())
+        self.perm_low_stock_threshold.setFixedSize(120, 36)     # room for 999 at Windows font sizes
+        self.perm_low_stock_threshold.setStyleSheet(self._spin_style("QSpinBox"))
         self.perm_low_stock_threshold.setEnabled(False)
         units = QLabel("units or fewer"); units.setStyleSheet(f"color:{MUTED};font-size:11px;")
         ls_row.addWidget(lbl); ls_row.addWidget(self.perm_low_stock_threshold); ls_row.addWidget(units); ls_row.addStretch()
