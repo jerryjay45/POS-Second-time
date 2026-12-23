@@ -257,6 +257,7 @@ class ProductDialog(QDialog):
 
         sell_col.addWidget(self._flabel("Selling Price"))
         self.f_price = QLineEdit(); self.f_price.setReadOnly(True); self.f_price.setFixedHeight(36)
+        self.f_price.setMinimumWidth(110)
         self.f_price.setPlaceholderText("Enter a cost above to calculate")
         self.f_price.setStyleSheet(
             f"QLineEdit{{background:#0d1a10;color:{GREEN};border:1px solid #1a3a20;"
@@ -291,7 +292,7 @@ class ProductDialog(QDialog):
 
         # ── Section 3: Discounts (right column) ───────────────────────
         right_col.addWidget(_section("Discounts"))
-        disc_row = QHBoxLayout(); disc_row.setSpacing(8)
+        disc_row = QVBoxLayout(); disc_row.setSpacing(8)
         d1_col = QVBoxLayout(); d1_col.setSpacing(4)
         d2_col = QVBoxLayout(); d2_col.setSpacing(4)
 
