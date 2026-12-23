@@ -377,7 +377,8 @@ def recalculate_selling_prices(group_id: int = None) -> int:
         q = """SELECT p.id, p.cost, p.is_case, g.profit_margin
                FROM products p JOIN groups g ON g.id = p.group_id
                WHERE p.alias_group_id IS NULL AND p.variant_group_id IS NULL
-                 AND (p.is_case = 0 OR p.case_master = 'case')"""
+                 AND (p.is_case = 0 OR p.case_master = 'case')
+                 AND p.cost > 0"""    # no cost (imported stock): keep the price it has
         params = []
         if group_id is not None:
             q += " AND p.group_id = ?"

@@ -160,5 +160,16 @@ class NoCost(unittest.TestCase):
         self.assertEqual(_get(pid)["effective_selling_price"], 80.0)
 
 
+class NoCostMarkup(unittest.TestCase):
+    def test_changing_a_groups_markup_leaves_prices_without_a_cost(self):
+        gid = P.add_group("IMPORTED")
+        no_cost = P.add_product("IMP1", "IMPORTED ITEM", 0.0, 80.0, group_id=gid)
+        with_cost = P.add_product("IMP2", "COSTED ITEM", 100.0, 110.0, group_id=gid)
+        P.update_group_margin(gid, 0.25)
+        P.recalculate_selling_prices(gid)
+        self.assertEqual(_get(no_cost)["selling_price"], 80.0)
+        self.assertEqual(_get(with_cost)["selling_price"], 125.0)
+
+
 if __name__ == "__main__":
     unittest.main()
