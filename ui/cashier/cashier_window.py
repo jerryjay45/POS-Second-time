@@ -352,7 +352,7 @@ class CashierWindow(BaseWindow):
         # Widened from the original 90px — that fit "$2.50" fine but clips
         # both header text like "GCT (16.5%)" and JMD-scale prices like
         # "$1,258.00" / "-$1,258.00", which are routine here, not edge cases.
-        for col, w in enumerate([70, 100, 100, 115, 100, 60], start=1):
+        for col, w in enumerate([100, 100, 100, 115, 100, 60], start=1):
             hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
             self.cart_table.setColumnWidth(col, w)
         self.cart_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -980,7 +980,7 @@ class CashierWindow(BaseWindow):
                 border-radius: 4px;
                 color: {DARK_CARD};
                 font-weight: 600;
-                padding: 2px 4px;
+                padding: 0;
             }}
         """)
         self.cart_table.setCellWidget(row, col, editor)
@@ -1195,7 +1195,7 @@ class CashierWindow(BaseWindow):
             qty_spin.setFixedHeight(30)
             qty_spin.setStyleSheet(f"""
                 QDoubleSpinBox{{background:transparent;color:{DARK_CARD};
-                border:none;font-size:12px;font-weight:600;}}
+                border:none;font-size:12px;font-weight:600;padding:0;}}
                 QDoubleSpinBox:focus{{background:white;border:1px solid {AMBER};border-radius:4px;}}
                 QDoubleSpinBox::up-button,QDoubleSpinBox::down-button{{width:14px;height:14px;}}
             """)
