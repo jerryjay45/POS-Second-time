@@ -40,6 +40,7 @@ from core.db_products import (
     save_product, get_pack_info,
 )
 from core import case_pricing as cp
+from ui.supervisor.barcode_check import BarcodeWarning
 from ui.supervisor.packaging_panels import AddSinglePanel, AddCasePanel, CasePriceRule, JoinGroupDialog
 from core.db_config import get as cfg_get
 from config import DB_PRODUCTS
@@ -88,6 +89,11 @@ class ProductDialog(QDialog):
         if (event.type() == QEvent.Type.KeyPress and isinstance(obj, QLineEdit)
                 and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
                 and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier)):
+            warnings = (self.barcode_warning, self.single_panel.barcode_warning,
+                        self.addcase_panel.barcode_warning)
+            if any(obj is w.edit and w.check() for w in warnings):
+                obj.selectAll()      # stay here, so the next scan replaces the taken barcode
+                return True
             self._focus_next_field()
             return True
         return super().eventFilter(obj, event)
@@ -228,6 +234,9 @@ class ProductDialog(QDialog):
         self.f_name    = self._field("Name",    "e.g. COCA COLA 330ML")
         for lbl, inp in [self.f_barcode, self.f_name]:
             left_col.addWidget(lbl); left_col.addWidget(inp)
+            if inp is self.f_barcode[1]:
+                self.barcode_warning = BarcodeWarning(inp, lambda: self._editing_product_id)
+                left_col.addWidget(self.barcode_warning)
 
         # ── Section 2: Pricing (left column) ──────────────────────────
         left_col.addSpacing(4)
@@ -258,7 +267,7 @@ class ProductDialog(QDialog):
         sell_col.addWidget(self._flabel("Selling Price"))
         self.f_price = QLineEdit(); self.f_price.setReadOnly(True); self.f_price.setFixedHeight(36)
         self.f_price.setMinimumWidth(110)
-        self.f_price.setPlaceholderText("Enter a cost above to calculate")
+        self.f_price.setPlaceholderText("Needs cost")
         self.f_price.setStyleSheet(
             f"QLineEdit{{background:#0d1a10;color:{GREEN};border:1px solid #1a3a20;"
             f"border-radius:6px;padding:0 10px;font-size:14px;font-weight:700;}}"
@@ -541,6 +550,10 @@ class ProductDialog(QDialog):
         # ── Add Single / Add Case panels (ui/supervisor/packaging_panels.py) ──
         self.single_panel = AddSinglePanel(); self.single_panel.setVisible(False)
         self.addcase_panel = AddCasePanel();  self.addcase_panel.setVisible(False)
+        for panel in (self.single_panel, self.addcase_panel):
+            # their new barcode mustn't be the one in this product's own Barcode box either
+            panel.barcode_warning.other_box = self.f_barcode[1]
+            self.f_barcode[1].textChanged.connect(panel.barcode_warning.check)
         self.single_panel.unlink_btn.clicked.connect(self._unlink)
         lay.addWidget(self.single_panel)
         lay.addWidget(self.addcase_panel)

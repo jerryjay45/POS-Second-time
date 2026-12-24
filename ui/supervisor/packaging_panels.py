@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
 
 from core import case_pricing as cp
 from core.db_products import generate_barcode, preview_join_group
+from ui.supervisor.barcode_check import BarcodeWarning
 from ui.shared.theme import (
     AMBER, AMBER_DARK, AMBER_LIGHTEST, DARK, DARK_CARD, WHITE, BORDER, MUTED, LABEL_TEXT, GREEN, RED,
 )
@@ -224,6 +225,8 @@ class AddSinglePanel(QFrame):
         self.barcode = QLineEdit(); self.barcode.setFixedHeight(32); self.barcode.setStyleSheet(_INPUT)
         self.barcode.setPlaceholderText("Scan the single's barcode, or Generate one"); _upper(self.barcode)
         lay.addLayout(_barcode_row(self.barcode))
+        self.barcode_warning = BarcodeWarning(self.barcode)
+        lay.addWidget(self.barcode_warning)
 
         lay.addWidget(_label("Single's price"))
         self.rule = SinglePriceRule()
@@ -343,6 +346,8 @@ class AddCasePanel(QFrame):
         self.barcode = QLineEdit(); self.barcode.setFixedHeight(32); self.barcode.setStyleSheet(_INPUT)
         self.barcode.setPlaceholderText("Scan the case's barcode, or Generate one"); _upper(self.barcode)
         lay.addLayout(_barcode_row(self.barcode))
+        self.barcode_warning = BarcodeWarning(self.barcode)
+        lay.addWidget(self.barcode_warning)
 
         lay.addWidget(_label("Case's price"))
         self.rule = CasePriceRule()

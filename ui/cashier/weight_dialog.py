@@ -5,7 +5,7 @@ The box opens in the product's own unit. If the scale reads in the other one, th
 the weight is converted, so .weight is always in the product's unit (the unit its price is per).
 """
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
+from PyQt6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
 
 from ui.shared.theme import AMBER, BORDER, DARK_CARD, RED, WHITE
 from utils.currency import format_currency
@@ -25,7 +25,15 @@ class WeightDialog(QDialog):
         self.setFixedWidth(340)
         self.setStyleSheet(f"QDialog{{background:{WHITE};}} QLabel{{color:{DARK_CARD};background:transparent;}}")
 
-        lay = QVBoxLayout(self)
+        # Everything sits on a white panel of its own. A desktop style can leave the dialog's own
+        # background dark, which made the dark text unreadable.
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        body = QFrame()
+        body.setObjectName("weightBody")
+        body.setStyleSheet(f"QFrame#weightBody{{background:{WHITE};}}")
+        outer.addWidget(body)
+        lay = QVBoxLayout(body)
         lay.setContentsMargins(20, 18, 20, 18)
         lay.setSpacing(8)
         title = QLabel(name)
@@ -49,9 +57,10 @@ class WeightDialog(QDialog):
             b.setCheckable(True)
             b.setAutoDefault(False)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)     # typing stays in the weight box
-            b.setFixedSize(46, 44)
+            b.setFixedSize(52, 44)
             b.setStyleSheet(
-                f"QPushButton{{background:{WHITE};color:{DARK_CARD};border:1px solid {BORDER};border-radius:6px;}}"
+                f"QPushButton{{background:{WHITE};color:{DARK_CARD};border:1px solid {BORDER};border-radius:6px;"
+                f"padding:0;font-size:15px;}}"          # the app's button padding cut "kg" off
                 f"QPushButton:checked{{background:{AMBER};color:{DARK_CARD};font-weight:700;border:none;}}")
             b.clicked.connect(lambda _, u=u: self.set_entry_unit(u))
             self.unit_buttons[u] = b
