@@ -22,7 +22,7 @@ import json
 import os
 
 from PyQt6.QtCore import Qt, QTimer, QSettings, QPoint, pyqtSignal
-from PyQt6.QtGui import QFont, QFontDatabase
+from PyQt6.QtGui import QFont, QFontDatabase, QPixmap
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFrame,
                              QComboBox, QSpinBox, QPlainTextEdit, QTextEdit, QScrollArea, QMessageBox,
                              QFileDialog, QDialog, QDialogButtonBox, QSizePolicy)
@@ -32,6 +32,7 @@ from ui.shared.theme import (AMBER, AMBER_DARK, DARK, DARK_CARD, WARM_WHITE,
                              WHITE, BORDER, MUTED, RED, GREEN)
 AMBER_TEXT_ON_WHITE = "#8a5510"      # same value the Manager window uses (not part of the theme)
 from utils import receipt_layout as RL
+from utils import receipt_logo as RG
 from utils import receipt_samples as RS
 from utils import receipt_setup_io as IO
 from utils.printer_capabilities import (STANDARD_WIDTHS_MM, columns_for_width_mm,
@@ -99,6 +100,104 @@ def _btn(text: str, primary: bool = False) -> QPushButton:
                         f"border-radius:7px;padding:7px 12px;font-size:12px;font-weight:600;}}"
                         f"QPushButton:hover{{background:{AMBER};color:{DARK};}}")
     return b
+
+
+class LogoCard(QFrame):
+    """Import the shop logo and choose how this PC prints it. Saved as soon as it is changed."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("card")
+        self.setStyleSheet(f"QFrame#card{{background:{WARM_WHITE};border:1px solid {BORDER};border-radius:8px;}}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 12)
+        lay.setSpacing(8)
+        title = QLabel("LOGO")
+        title.setStyleSheet(f"color:{MUTED};font-size:10px;font-weight:700;letter-spacing:1px;border:none;")
+        lay.addWidget(title)
+
+        self.picture = QLabel()
+        self.picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.picture.setMinimumHeight(80)
+        self.picture.setStyleSheet(f"background:{WHITE};border:1px solid {BORDER};color:{MUTED};font-size:11px;")
+        lay.addWidget(self.picture)
+        row = QHBoxLayout()
+        choose = _btn("Choose picture…")
+        choose.clicked.connect(lambda: self.choose())
+        self.remove_btn = _btn("Remove")
+        self.remove_btn.clicked.connect(self.remove)
+        row.addWidget(choose)
+        row.addWidget(self.remove_btn)
+        row.addStretch()
+        lay.addLayout(row)
+
+        self.on_cb = make_checkbox("Print the logo on sale receipts (this PC)", False)
+        lay.addWidget(self.on_cb)
+        lay.addWidget(_lbl("Printer"))
+        self.kind_combo = QComboBox()
+        self.kind_combo.addItem("Thermal", "thermal")
+        self.kind_combo.addItem("Dot matrix (Epson TM-U220)", "dot")
+        self.kind_combo.setStyleSheet(_INPUT)
+        lay.addWidget(self.kind_combo)
+        lay.addWidget(_lbl("Logo size"))
+        self.size_combo = QComboBox()
+        self.size_combo.addItem("Small", "small")
+        self.size_combo.addItem("Medium", "medium")
+        self.size_combo.setStyleSheet(_INPUT)
+        lay.addWidget(self.size_combo)
+        self.note = _hint("")
+        lay.addWidget(self.note)
+
+        self.load()
+        self.on_cb.toggled.connect(lambda on: self._set(RG.KEY_ON, "1" if on else "0"))
+        self.kind_combo.activated.connect(lambda _i: self._set(RG.KEY_KIND, self.kind_combo.currentData()))
+        self.size_combo.activated.connect(lambda _i: self._set(RG.KEY_SIZE, self.size_combo.currentData()))
+
+    def showEvent(self, event):
+        self.load()              # the paper width may have changed since
+        super().showEvent(event)
+
+    def _set(self, key: str, value: str):
+        from core import db_config
+        db_config.set(key, value)
+        self.load()
+
+    def load(self):
+        from core import db_config
+        img = RG.preview_image()
+        if img is None:
+            self.picture.setText("No logo yet")
+        else:
+            self.picture.setPixmap(QPixmap.fromImage(img))
+        for w, value in ((self.kind_combo, RG.kind()), (self.size_combo, RG.size())):
+            w.setCurrentIndex(w.findData(value))
+        self.on_cb.blockSignals(True)
+        self.on_cb.setChecked(img is not None and db_config.get(RG.KEY_ON, "0") == "1")
+        self.on_cb.blockSignals(False)
+        dot = RG.kind() == "dot"
+        self.on_cb.setEnabled(img is not None)
+        self.remove_btn.setEnabled(img is not None)
+        self.size_combo.setEnabled(not dot)
+        self.note.setText(("A dot matrix printer is slow with pictures, so the customer waits longer. "
+                           "Print a test receipt with it on and off before keeping it. " if dot else "")
+                          + "Logo changes are saved straight away.")
+
+    def choose(self, path: str = ""):
+        if not path:
+            path, _f = QFileDialog.getOpenFileName(self, "Choose the logo", "",
+                                                   "Pictures (*.png *.jpg *.jpeg *.bmp)")
+        if not path:
+            return
+        try:
+            RG.import_logo(path)
+        except Exception as e:
+            QMessageBox.warning(self, "Logo", str(e))
+            return
+        self.load()
+
+    def remove(self):
+        RG.remove_logo()
+        self.load()
 
 
 class ReceiptDesignerTab(QWidget):
@@ -189,6 +288,9 @@ class ReceiptDesignerTab(QWidget):
         self.copies_spin.setStyleSheet(_INPUT)
         bl.addWidget(self.copies_spin)
         left.addWidget(box)
+
+        # ---- Logo ----
+        left.addWidget(LogoCard())
 
         # ---- Paper & feed ----
         box, bl = _card("Paper (this PC)")
