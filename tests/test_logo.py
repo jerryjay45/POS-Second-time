@@ -64,7 +64,8 @@ class Logo(unittest.TestCase):
         self.assertLessEqual((len(rows[0]), len(rows)), (160, 56))
         bands = (len(rows) + 7) // 8
         self.assertEqual(data.count(b"\x1b*\x00"), bands)
-        self.assertEqual(len(data), 3 + 6 + bands * (5 + len(rows[0]) + 1) + 5 + 3)
+        self.assertEqual(data[3:6], b"\x1bJ\x18")                 # takes up paper slack first
+        self.assertEqual(len(data), 3 + 3 + 6 + bands * (5 + len(rows[0]) + 1) + 5 + 3)
 
     def test_thermal_commands(self):
         L.import_logo(_picture())

@@ -111,6 +111,9 @@ def escpos_bytes(rows: list[list[bool]], printer_kind: str) -> bytes:
     h, w = len(rows), len(rows[0])
     out = bytearray(b"\x1ba\x01")                                   # ESC a 1: centre
     if printer_kind == "dot":
+        # Feed about 4 mm first (ESC J 24, in 1/144"): after a receipt is torn off the
+        # paper is slack, and the first pass of the logo came out squashed.
+        out += b"\x1bJ\x18"
         out += b"\x1bU\x01\x1b3\x10"       # one print direction so bands line up; 16/144" = 8 dots
         for top in range(0, h, 8):
             out += bytes([0x1B, 0x2A, 0, w & 0xFF, w >> 8])         # ESC * 0
