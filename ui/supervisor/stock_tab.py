@@ -5,7 +5,7 @@ Stock management tab.
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QPushButton, QLineEdit, QComboBox, QLabel, QFrame, QHeaderView,
-    QAbstractItemView, QSplitter, QDialog, QMessageBox,
+    QAbstractItemView, QSplitter, QDialog, QMessageBox, QDoubleSpinBox,
 )
 from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QIcon, QPixmap
@@ -21,11 +21,13 @@ from core.db_products import (
     count_low_stock_products, low_stock_summary,
     get_stock_adjustments, get_product_by_id,
     get_variant_groups, adjust_variant_group_stock, get_low_stock_variant_groups,
+    get_variant_group_by_id, get_group_members, get_product_by_barcode, describe_packs, line_name,
+    case_sizes, case_breakdown,
 )
 from core.db_config import get_int
 from core.db_users import get_user_by_id
 from ui.shared.qty_spinbox import QtySpinBox
-from utils.quantity import clean_qty
+from utils.quantity import clean_qty, fmt_qty, qty_unit, QTY_DECIMALS
 
 
 def _stock_text(stock: int, threshold: int) -> str:
@@ -177,7 +179,7 @@ def _neutral_btn(text: str, height: int = 36) -> QPushButton:
 # ── History Dialog ────────────────────────────────────────────────────────────
 
 class HistoryDialog(QDialog):
-    def __init__(self, product_id: int, product_name: str, parent=None):
+    def __init__(self, product_id: int, product_name: str, parent=None, group_id: int = None):
         super().__init__(parent)
         self.setWindowTitle(f"Adjustment History — {product_name}")
         self.setMinimumSize(700, 480)
@@ -192,7 +194,7 @@ class HistoryDialog(QDialog):
         lay.addWidget(title)
 
         # Table
-        table = QTableWidget(); table.setColumnCount(5)
+        self.table = table = QTableWidget(); table.setColumnCount(5)
         table.setHorizontalHeaderLabels(["Change", "Reason", "By", "When", "Notes"])
         hh = table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -206,14 +208,18 @@ class HistoryDialog(QDialog):
         table.setShowGrid(False)
         table.setStyleSheet(self._table_style())
 
-        rows = get_stock_adjustments(product_id, limit=200)
+        if group_id is None and product_id is not None:
+            p = get_product_by_id(product_id)
+            group_id = p["variant_group_id"] if p else None
+        rows = (get_stock_adjustments(variant_group_id=group_id, limit=200) if group_id is not None
+                else get_stock_adjustments(product_id, limit=200))
         C = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter
         for i, adj in enumerate(rows):
             table.insertRow(i); table.setRowHeight(i, 36)
             qty   = adj["qty_change"]
             sign  = "＋" if qty > 0 else "−"
             color = GREEN if qty > 0 else RED
-            qi = QTableWidgetItem(f"{sign}{abs(qty)}")
+            qi = QTableWidgetItem(f"{sign}{fmt_qty(abs(qty))}")
             qi.setForeground(QColor(color)); qi.setTextAlignment(C)
             f = QFont(); f.setBold(True); qi.setFont(f)
             table.setItem(i, 0, qi)
@@ -265,14 +271,23 @@ class HistoryDialog(QDialog):
 # ── Stock Adjustment Dialog ──────────────────────────────────────────────────
 
 class StockAdjustDialog(QDialog):
-    """Pop-up form for adding/removing stock on a single product — mirrors the
-    pop-up pattern used by ProductDialog on the Products tab."""
+    """Pop-up form for adding/removing stock, by units or by case — mirrors the pop-up pattern
+    used by ProductDialog on the Products tab. Works on one product, or (group_id) on a variant
+    group's shared stock; case_size preselects that case."""
 
     def __init__(self, user: dict, product_id: int, product_name: str,
-                 threshold: int, parent=None):
+                 threshold: int, parent=None, case_size=None, group_id: int = None):
         super().__init__(parent)
         self.user       = user
         self.product_id = product_id
+        self.group_id   = group_id
+        if group_id is None:
+            p = get_product_by_id(product_id)
+            self.unit = p["sold_by"] if p else None
+        else:
+            members = get_group_members("variant", group_id)
+            first = get_product_by_id(members[0]["id"]) if members else None
+            self.unit = first["sold_by"] if first else None
         self.threshold  = threshold
         self.product_name = product_name
         self.changed    = False  # set True if any adjustment was made
@@ -309,9 +324,20 @@ class StockAdjustDialog(QDialog):
         sc.addWidget(self.stock_note_lbl)
         lay.addWidget(self.stock_card)
 
-        lay.addWidget(self._section_lbl("Quantity"))
+        lay.addWidget(self._section_lbl("Add By"))
+        self.add_by = QComboBox()
+        self.add_by.addItem(self.unit or "Units", None)
+        for size in case_sizes(product_id, group_id):
+            self.add_by.addItem(f"Case of {qty_unit(size, self.unit)}", size)
+        self.add_by.setFixedHeight(38)
+        self.add_by.setStyleSheet(_combobox_style(13))
+        lay.addWidget(self.add_by)
+
+        self.qty_lbl = self._section_lbl("Quantity")
+        lay.addWidget(self.qty_lbl)
         self.qty = QtySpinBox(maximum=99999)      # whole numbers or decimals
         self.qty.setFixedHeight(38)
+        self.qty.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
         self.qty.setStyleSheet(
             f"QDoubleSpinBox{{background:{WHITE};border:2px solid {BORDER};"
             f"border-radius:7px;padding:0;font-size:13px;color:{DARK_CARD};outline:none;}}"
@@ -319,6 +345,11 @@ class StockAdjustDialog(QDialog):
             f"QDoubleSpinBox:hover{{border-color:{AMBER_LIGHTEST};}}"
         )
         lay.addWidget(self.qty)
+
+        self.preview_lbl = QLabel("")
+        self.preview_lbl.setStyleSheet(f"color:{DARK_CARD};font-size:12px;font-weight:600;")
+        self.preview_lbl.setWordWrap(True)
+        lay.addWidget(self.preview_lbl)
 
         lay.addWidget(self._section_lbl("Reason"))
         self.reason = QComboBox()
@@ -354,57 +385,111 @@ class StockAdjustDialog(QDialog):
         bottom_row.addWidget(hist_btn, stretch=1); bottom_row.addWidget(close_btn)
         lay.addLayout(bottom_row)
 
+        if case_size is not None:
+            i = self.add_by.findData(case_size)
+            if i >= 0:
+                self.add_by.setCurrentIndex(i)
+        self.add_by.currentIndexChanged.connect(self._on_add_by)
+        self.qty.valueChanged.connect(self._refresh_preview)
         self._refresh_stock_label()
+        self._on_add_by()
+
+    def _on_add_by(self, *_):
+        """Cases are counted whole; units and weights take decimals."""
+        cases = self.add_by.currentData() is not None
+        value = max(1, int(self.qty.value())) if cases else self.qty.value()
+        self.qty.setDecimals(0 if cases else QTY_DECIMALS)
+        self.qty.setMinimum(1 if cases else 0.001)
+        self.qty.setValue(value)
+        self.qty_lbl.setText("NUMBER OF CASES" if cases else "QUANTITY")
+        self._refresh_preview()
+
+    def _current_stock(self):
+        if self.group_id is not None:
+            g = get_variant_group_by_id(self.group_id)
+            return clean_qty(g["stock"]) if g else 0
+        p = get_product_by_id(self.product_id)
+        return clean_qty(p["effective_stock"]) if p else 0
+
+    def _amount(self, qty):
+        """'72 units', '1 unit', '37 lb'."""
+        return qty_unit(qty, self.unit) if self.unit else f"{fmt_qty(qty)} unit{'' if qty == 1 else 's'}"
+
+    def _change(self):
+        """(total quantity, cases text or '') for what is typed in."""
+        size, n = self.add_by.currentData(), clean_qty(self.qty.value())
+        if size is None:
+            return n, ""
+        return clean_qty(n * size), f"{n} case{'' if n == 1 else 's'} × {qty_unit(size, self.unit)}"
+
+    def _refresh_preview(self, *_):
+        total, cases = self._change()
+        stock = self._current_stock()
+        if cases:
+            self.preview_lbl.setText(f"{cases} = {self._amount(total)}.  "
+                                     f"Stock {fmt_qty(stock)} → {fmt_qty(stock + total)}")
+        else:
+            self.preview_lbl.setText(f"Stock {fmt_qty(stock)} → {fmt_qty(stock + total)} when added")
 
     def _refresh_stock_label(self):
-        p = get_product_by_id(self.product_id)
-        stock = p["effective_stock"] if p else 0
+        stock = self._current_stock()
         color = _stock_color(stock, self.threshold)
         self.stock_value_lbl.setStyleSheet(f"color:{color};font-size:22px;font-weight:800;border:none;")
-        self.stock_value_lbl.setText(f"{stock} unit{'s' if stock != 1 else ''}")
+        self.stock_value_lbl.setText(self._amount(stock))
+        breakdowns = (case_breakdown(stock, size, self.unit, show_size=True)
+                      for size in case_sizes(self.product_id, self.group_id))
+        notes = [" · ".join(b for b in breakdowns if b)]
+        p = get_product_by_id(self.product_id) if self.group_id is None else None
         if p and p.get("variant_group_id"):
-            self.stock_note_lbl.setText(
-                f"Shared with {p.get('variant_group_name', 'variant group')}"
-            )
-            self.stock_note_lbl.setVisible(True)
-        else:
-            self.stock_note_lbl.setVisible(False)
+            notes.append(f"Shared with {p.get('variant_group_name', 'variant group')}")
+        elif self.group_id is not None:
+            notes.append("Shared by every item in this variant group")
+        text = "\n".join(n for n in notes if n)
+        self.stock_note_lbl.setText(text)
+        self.stock_note_lbl.setVisible(bool(text))
+        self._refresh_preview()
 
-    def _confirm(self, verb: str, qty: int, reason: str) -> bool:
+    def _apply(self, sign: int) -> str | None:
+        """Confirm and make the change; returns what was moved, or None if not confirmed."""
+        total, cases = self._change()
+        reason, stock = self.reason.currentText(), self._current_stock()
+        moved = f"{cases} ({self._amount(total)})" if cases else self._amount(total)
+        verb, way = ("Add", "to") if sign > 0 else ("Remove", "from")
         reply = QMessageBox.question(
             self, "Confirm Stock Change",
-            f"{verb} {qty} unit{'s' if qty != 1 else ''} "
-            f"{'to' if verb == 'Add' else 'from'} {self.product_name}?\n"
+            f"{verb} {moved} {way} {self.product_name}?\n"
+            f"Stock {fmt_qty(stock)} → {fmt_qty(stock + sign * total)}\n"
             f"Reason: {reason}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
-        return reply == QMessageBox.StandardButton.Yes
+        if reply != QMessageBox.StandardButton.Yes:
+            return None
+        if cases:
+            reason = f"{reason}: {cases}"
+        if self.group_id is not None:
+            adjust_variant_group_stock(self.group_id, sign * total, reason, self.user["id"])
+        else:
+            adjust_stock(self.product_id, sign * total, reason, self.user["id"])
+        self.changed = True
+        self._refresh_stock_label()
+        return moved
 
     def _do_add(self):
-        qty, reason = clean_qty(self.qty.value()), self.reason.currentText()
-        if not self._confirm("Add", qty, reason):
-            return
-        adjust_stock(self.product_id, qty, reason, self.user["id"])
-        self.changed = True
-        self._refresh_stock_label()
-        self.feedback.setStyleSheet(f"color:{GREEN};font-size:12px;font-weight:600;")
-        self.feedback.setText(f"✓  Added {qty} unit{'s' if qty != 1 else ''}")
+        moved = self._apply(1)
+        if moved:
+            self.feedback.setStyleSheet(f"color:{GREEN};font-size:12px;font-weight:600;")
+            self.feedback.setText(f"✓  Added {moved}")
 
     def _do_remove(self):
-        qty, reason = clean_qty(self.qty.value()), self.reason.currentText()
-        if not self._confirm("Remove", qty, reason):
-            return
-        adjust_stock(self.product_id, -qty, reason, self.user["id"])
-        self.changed = True
-        self._refresh_stock_label()
-        self.feedback.setStyleSheet(f"color:{AMBER_TEXT_ON_LIGHT};font-size:12px;font-weight:600;")
-        self.feedback.setText(f"✓  Removed {qty} unit{'s' if qty != 1 else ''}")
+        moved = self._apply(-1)
+        if moved:
+            self.feedback.setStyleSheet(f"color:{AMBER_TEXT_ON_LIGHT};font-size:12px;font-weight:600;")
+            self.feedback.setText(f"✓  Removed {moved}")
 
     def _show_history(self):
-        p = get_product_by_id(self.product_id)
-        name = p["name"] if p else self.title_lbl.text()
-        dlg = HistoryDialog(self.product_id, name, self)
-        dlg.exec()
+        p = get_product_by_id(self.product_id) if self.group_id is None else None
+        name = p["name"] if p else self.product_name
+        HistoryDialog(self.product_id, name, self, group_id=self.group_id).exec()
 
     def _section_lbl(self, text: str) -> QLabel:
         l = QLabel(text.upper())
@@ -474,10 +559,10 @@ class StockTab(QWidget):
         # Toolbar
         tb = QHBoxLayout(); tb.setSpacing(6)
         self.search_inp = QLineEdit()
-        self.search_inp.setPlaceholderText("🔍  Search by product name or group…")
+        self.search_inp.setPlaceholderText("🔍  Search by name, or scan a single or case…")
         self.search_inp.setFixedHeight(34)
         self.search_inp.setStyleSheet(_lineedit_style())
-        self.search_inp.returnPressed.connect(self._search)
+        self.search_inp.returnPressed.connect(self._on_search_enter)
 
         clr_btn = self._clear_search_btn("Clear search")
         clr_btn.clicked.connect(lambda: (
@@ -503,22 +588,24 @@ class StockTab(QWidget):
         self.stock_table.setHorizontalHeaderLabels(["Product", "Group", "Stock", "Actions"])
         hh = self.stock_table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.stock_table.setColumnWidth(1, 84)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self.stock_table.setColumnWidth(2, 70)
+        self.stock_table.setColumnWidth(2, 140)       # stock over its case breakdown
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         # Was 150px — "Adjust" + "History" side by side measured a ~140px
         # bare minimum (font metrics: "Adjust" ~61px, "History" ~67px,
         # plus spacing/margins), leaving almost no slack and causing
         # visible truncation. 170px gives real breathing room without
         # excess dead space (190 left a visibly large empty gap).
-        self.stock_table.setColumnWidth(3, 170)
+        self.stock_table.setColumnWidth(3, 150)
         self.stock_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.stock_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.stock_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.stock_table.verticalHeader().setVisible(False)
         self.stock_table.setShowGrid(False)
-        self.stock_table.setStyleSheet(self._table_style())
+        self.stock_table.setStyleSheet(
+            self._table_style() + "QTableWidget::item{padding:4px 8px;}")
         self.stock_table.doubleClicked.connect(self._on_stock_dbl_click)
         ll.addWidget(self.stock_table, stretch=1)
 
@@ -559,6 +646,16 @@ class StockTab(QWidget):
             f"QPushButton:pressed{{background:{AMBER_DARK};color:{DARK};}}"
         )
         self.pool_refresh_btn.clicked.connect(self._load_pool_table)
+        self.pool_open_btn = QPushButton("By case / History")
+        self.pool_open_btn.setFixedHeight(26)
+        self.pool_open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pool_open_btn.setToolTip("Click a group, then add or remove by case and see its history")
+        self.pool_open_btn.setStyleSheet(
+            self.pool_refresh_btn.styleSheet()
+            + f"QPushButton:disabled{{color:{MUTED};border-color:{BORDER};}}")
+        self.pool_open_btn.setEnabled(False)
+        self.pool_open_btn.clicked.connect(self._open_selected_group)
+        pool_hdr.addWidget(self.pool_open_btn)
         pool_hdr.addWidget(self.pool_refresh_btn)
         rl.addLayout(pool_hdr)
 
@@ -597,13 +694,19 @@ class StockTab(QWidget):
         # spinbox+icon-button content (~92px) or the header label itself
         # ("Remove Stock" alone measures ~86px of text) — my first pass
         # sized purely for content and clipped the "Remove Stock" header.
-        self.pool_table.setColumnWidth(2, 140)
-        self.pool_table.setColumnWidth(3, 140)
+        self.pool_table.setColumnWidth(2, 118)
+        self.pool_table.setColumnWidth(3, 122)
         self.pool_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.pool_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.pool_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.pool_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.pool_table.verticalHeader().setVisible(False)
         self.pool_table.setShowGrid(False)
-        self.pool_table.setStyleSheet(self._table_style())
+        self.pool_table.setStyleSheet(
+            self._table_style() + "QTableWidget::item{padding:8px 4px;}"
+            "QHeaderView::section{padding:8px 4px;}")
+        self.pool_table.itemSelectionChanged.connect(
+            lambda: self.pool_open_btn.setEnabled(self._selected_group() is not None))
+        self.pool_table.doubleClicked.connect(lambda _: self._open_selected_group())
         rl.addWidget(self.pool_table, stretch=1)
 
         self.pool_empty_lbl = QLabel("No variant groups have been set up yet.")
@@ -688,6 +791,7 @@ class StockTab(QWidget):
             add_l.setContentsMargins(4, 2, 4, 2); add_l.setSpacing(4)
             add_spin = QtySpinBox()
             add_spin.setFixedHeight(28); add_spin.setFixedWidth(68)
+            add_spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
             add_spin.setStyleSheet(
                 f"QDoubleSpinBox{{background:{WHITE};border:1px solid {BORDER};"
                 f"border-radius:5px;padding:0;font-size:11px;color:{DARK_CARD};outline:none;}}"
@@ -707,6 +811,7 @@ class StockTab(QWidget):
             rem_l.setContentsMargins(4, 2, 4, 2); rem_l.setSpacing(4)
             rem_spin = QtySpinBox()
             rem_spin.setFixedHeight(28); rem_spin.setFixedWidth(68)
+            rem_spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
             rem_spin.setStyleSheet(
                 f"QDoubleSpinBox{{background:{WHITE};border:1px solid {BORDER};"
                 f"border-radius:5px;padding:0;font-size:11px;color:{DARK_CARD};outline:none;}}"
@@ -719,6 +824,22 @@ class StockTab(QWidget):
             rem_l.addWidget(rem_spin); rem_l.addWidget(rem_btn)
             self.pool_table.setCellWidget(row, 3, rem_w)
 
+            sizes = case_sizes(variant_group_id=gid)
+            if sizes:
+                si.setToolTip(" · ".join(
+                    f"cases of {fmt_qty(s)}: {case_breakdown(stock, s) or 'less than one'}" for s in sizes))
+
+    def _selected_group(self):
+        """(id, name) of the group row that is clicked, or None."""
+        rows = self.pool_table.selectionModel().selectedRows()
+        item = self.pool_table.item(rows[0].row(), 0) if rows else None
+        return (item.data(Qt.ItemDataRole.UserRole), item.text()) if item else None
+
+    def _open_selected_group(self):
+        picked = self._selected_group()
+        if picked:
+            self._open_adjust_dialog(None, picked[1], group_id=picked[0])
+
     def _pool_adjust(self, group_id: int, delta: int, user_id: int):
         reason = "Restock" if delta > 0 else "Correction"
         adjust_variant_group_stock(group_id, delta, reason, user_id)
@@ -729,6 +850,29 @@ class StockTab(QWidget):
         self._pg_page   = 0
         self._pg_search = self.search_inp.text().strip()
         self._load_stock_table()
+
+    def _on_search_enter(self):
+        """A scanned case barcode goes straight to what is inside it."""
+        self._search()
+        p = get_product_by_barcode(self._pg_search) if self._pg_search else None
+        if p and p["is_case"]:
+            self._open_case(p)
+            self.search_inp.selectAll()                 # the next scan replaces it
+
+    def _open_case(self, case: dict):
+        size = clean_qty(case["case_qty"] or 0)
+        if case.get("case_variant_group_id"):
+            g = get_variant_group_by_id(case["case_variant_group_id"])
+            if g:
+                self._open_adjust_dialog(None, g["name"], case_size=size, group_id=g["id"])
+            return
+        single = get_product_by_id(case["case_product_id"]) if case.get("case_product_id") else None
+        if single:
+            self._open_adjust_dialog(single["id"], single["name"], case_size=size)
+        else:
+            QMessageBox.information(self, "Case Not Linked",
+                                    f"{case['name']} isn't linked to the item inside it. "
+                                    "Link it in the Products tab.")
 
     def _pool_search_fn(self):
         self._pool_search = self.pool_search_inp.text().strip()
@@ -751,21 +895,23 @@ class StockTab(QWidget):
                                               offset=self._pg_page * self._pg_per_page,
                                               out_only=out_only)
         else:
-            total    = count_products(search=search, exclude_cases=True)
+            cases_too = bool(search)
+            total    = count_products(search=search, exclude_cases=not cases_too)
             pages    = max(1, (total + self._pg_per_page - 1) // self._pg_per_page)
             self._pg_page = min(self._pg_page, pages - 1)
-            products = get_products(search=search, exclude_cases=True,
+            products = get_products(search=search, exclude_cases=not cases_too,
                                     limit=self._pg_per_page,
                                     offset=self._pg_page * self._pg_per_page)
 
+        describe_packs(products)
         self.stock_table.setRowCount(0)
         C = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter
 
         for row, p in enumerate(products):
             self.stock_table.insertRow(row)
-            self.stock_table.setRowHeight(row, 38)
+            self.stock_table.setRowHeight(row, 50)
 
-            name_item = QTableWidgetItem(p["name"])
+            name_item = QTableWidgetItem(line_name(p) if p["is_case"] else p["name"])
             name_item.setData(Qt.ItemDataRole.UserRole, p["id"])
             self.stock_table.setItem(row, 0, name_item)
 
@@ -776,6 +922,15 @@ class StockTab(QWidget):
             stock = p.get("effective_stock", p.get("stock", 0))
             color = _stock_color(stock, self._threshold)
             label = _stock_text(stock, self._threshold)
+            if p["is_case"]:
+                n = p["sell_stock"]
+                label = "Over" if n < 0 else f"{n} case{'' if n == 1 else 's'}"
+                color = RED if n <= 0 else GREEN
+            else:
+                sizes = case_sizes(p["id"])
+                parts = case_breakdown(stock, sizes[0], p.get("sold_by")) if sizes else ""
+                if parts:
+                    label += f"\n{parts}"
             si = QTableWidgetItem(label)
             si.setForeground(QColor(color)); si.setTextAlignment(C)
             f = QFont(); f.setBold(True); si.setFont(f)
@@ -786,9 +941,9 @@ class StockTab(QWidget):
             al.setContentsMargins(4, 2, 4, 2); al.setSpacing(4)
             for label, color, text_color, hover_text, cb in [
                 ("Adjust",  AMBER, AMBER_TEXT_ON_LIGHT, DARK,
-                 lambda _, pid=p["id"], pname=p["name"]: self._open_adjust_dialog(pid, pname)),
+                 lambda _, prod=p: self._open_row(prod)),
                 ("History", BLUE,  BLUE, "white",
-                 lambda _, pid=p["id"], pname=p["name"]: self._open_history(pid, pname)),
+                 lambda _, prod=p: self._open_row_history(prod)),
             ]:
                 b = QPushButton(label); b.setFixedHeight(26)
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -811,13 +966,33 @@ class StockTab(QWidget):
         self._pg_prev.setEnabled(self._pg_page > 0)
         self._pg_next.setEnabled(self._pg_page < pages - 1)
 
-    def _open_adjust_dialog(self, product_id: int, product_name: str):
+    def _open_row(self, p: dict):
+        if p["is_case"]:
+            self._open_case(p)
+        else:
+            self._open_adjust_dialog(p["id"], p["name"])
+
+    def _open_row_history(self, p: dict):
+        """A case has no stock of its own: show the history of what is inside it."""
+        if p["is_case"] and p.get("case_variant_group_id"):
+            g = get_variant_group_by_id(p["case_variant_group_id"])
+            if g:
+                HistoryDialog(None, g["name"], self, group_id=g["id"]).exec()
+            return
+        if p["is_case"] and p.get("case_product_id"):
+            p = get_product_by_id(p["case_product_id"]) or p
+        self._open_history(p["id"], p["name"])
+
+    def _open_adjust_dialog(self, product_id: int, product_name: str,
+                            case_size=None, group_id: int = None):
         """Open the pop-up stock-adjustment dialog for a single product —
         mirrors ProductDialog's add/edit pop-up on the Products tab."""
-        dlg = StockAdjustDialog(self.user, product_id, product_name, self._threshold, self)
+        dlg = StockAdjustDialog(self.user, product_id, product_name, self._threshold, self,
+                                case_size=case_size, group_id=group_id)
         dlg.exec()
         if dlg.changed:
             self._load_stock_table()
+            self._load_pool_table()
             self._refresh_alert()
 
     def _on_stock_dbl_click(self, index):
@@ -826,8 +1001,10 @@ class StockTab(QWidget):
         name_item = self.stock_table.item(index.row(), 0)
         if not name_item: return
         pid = name_item.data(Qt.ItemDataRole.UserRole)
-        if pid is not None:
-            self._open_adjust_dialog(pid, name_item.text())
+        p = get_product_by_id(pid) if pid is not None else None
+        if p:
+            describe_packs([p])
+            self._open_row(p)
 
     def _open_history(self, product_id: int, product_name: str):
         """Open history dialog directly from the table action button."""

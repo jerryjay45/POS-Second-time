@@ -30,6 +30,7 @@ A full-featured, open-source Point of Sale application for retail businesses, bu
 - **Cases and singles** — a case is made of a new single, an existing single, or a whole variant group (a mixed case); see [Cases, item groups and quantities](#cases-item-groups-and-quantities)
 - **Item Groups** — alias groups (shared cost, price and discounts) and variant groups (which also share stock): create, edit, and delete, with a paged, searchable list
 - Stock tracking, stock adjustment history, and price tag (shelf label) printing
+- Stock in or out by units or by case: scan a case barcode in the Stock tab, and the history records the number of cases
 - Void and refund processing with reason logging, including partial refunds of decimal quantities
 - Reports, transaction history, session reports, X-reports and Z-reports
 - **Quick Keys** — assign products to the F1–F8 keys

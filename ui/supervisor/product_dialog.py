@@ -16,7 +16,7 @@ Usage:
 
 import sqlite3
 
-from utils.quantity import clean_qty
+from utils.quantity import clean_qty, qty_unit
 from ui.shared.qty_spinbox import QtySpinBox
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -1352,12 +1352,17 @@ class ProductDialog(QDialog):
         p = get_product_by_id(self.f_case_parent.selected_id()) if self.f_case_parent.selected_id() else None
         return "the group's stock" if p and p.get("variant_group_id") else "parent stock"
 
+    def _cases_text(self, cases: int) -> str:
+        """'3 cases × 24', as the Stock tab records it."""
+        size = qty_unit(self.f_case_qty.value() or 1, self.f_sold_by.currentData())
+        return f"{cases} case{'' if cases == 1 else 's'} × {size}"
+
     def _case_restock_add(self):
         parent_id = self.f_case_parent.selected_id()
         if not parent_id: return
         cases = self.case_restock_qty.value()
         units = cases * (self.f_case_qty.value() or 1)
-        adjust_stock(parent_id, units, "Restock (case)", self.user["id"])
+        adjust_stock(parent_id, units, f"Restock: {self._cases_text(cases)}", self.user["id"])
         self._refresh_case_stock_lbl()
         self.case_restock_feedback.setStyleSheet(f"color:{GREEN};font-size:10px;font-weight:600;")
         self.case_restock_feedback.setText(
@@ -1368,7 +1373,7 @@ class ProductDialog(QDialog):
         if not parent_id: return
         cases = self.case_restock_qty.value()
         units = cases * (self.f_case_qty.value() or 1)
-        adjust_stock(parent_id, -units, "Correction (case)", self.user["id"])
+        adjust_stock(parent_id, -units, f"Correction: {self._cases_text(cases)}", self.user["id"])
         self._refresh_case_stock_lbl()
         self.case_restock_feedback.setStyleSheet(f"color:{AMBER_TEXT_ON_LIGHT};font-size:10px;font-weight:600;")
         self.case_restock_feedback.setText(

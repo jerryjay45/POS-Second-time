@@ -1219,6 +1219,44 @@ def describe_packs(products: list[dict]):
                 p["pack_label"] = "SINGLE"
 
 
+# ── Stock by case ──────────────────────────────────────────────────────────
+
+def case_sizes(product_id: int = None, variant_group_id: int = None) -> list:
+    """The case sizes (smallest first) that draw on one stock: a single's, or a variant group's
+    (cases of the group itself and cases of any of its members)."""
+    with _conn() as con:
+        if variant_group_id is None:
+            row = con.execute("SELECT variant_group_id FROM products WHERE id = ?",
+                              (product_id,)).fetchone()
+            variant_group_id = row["variant_group_id"] if row else None
+        if variant_group_id is None:
+            where, params = "case_product_id = ?", (product_id,)
+        else:
+            where = ("case_variant_group_id = ? OR case_product_id IN "
+                     "(SELECT id FROM products WHERE variant_group_id = ?)")
+            params = (variant_group_id, variant_group_id)
+        return [clean_qty(r[0]) for r in con.execute(
+            f"SELECT DISTINCT case_qty FROM products WHERE is_case = 1 AND case_qty > 0 AND ({where}) "
+            "ORDER BY case_qty", params)]
+
+
+def case_breakdown(stock, size, unit: str = None, show_size: bool = False) -> str:
+    """'3 cases + 10' for 82 in cases of 24 ('3 cases of 24 + 10' with show_size);
+    '' when there is nothing to break down."""
+    if stock <= 0 or not size:
+        return ""
+    cases = math.floor(round(stock / size, 6))
+    if not cases:
+        return ""
+    rest = clean_qty(stock - cases * size)
+    text = f"{cases} case{'' if cases == 1 else 's'}"
+    if show_size:
+        text += f" of {fmt_qty(size)}"
+    if rest:
+        text += f" + {fmt_qty(rest)}" + (f" {unit}" if unit else "")
+    return text
+
+
 def line_name(item: dict) -> str:
     """A cart line's name as shown and printed, with its case/single mark."""
     label = item.get("pack_label")
