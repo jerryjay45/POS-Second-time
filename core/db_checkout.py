@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS receipts (
     cash_tendered   REAL    DEFAULT NULL,
     card_amount     REAL    DEFAULT NULL,
     change_given    REAL    DEFAULT NULL,
+    gct_rate        REAL    DEFAULT NULL,      -- rate charged, e.g. 0.15 (NULL on older sales)
     status          TEXT    NOT NULL DEFAULT 'completed'
                             CHECK(status IN ('completed','voided','refunded')),
     created_at      TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
@@ -137,6 +138,8 @@ def init_db():
             con.execute("ALTER TABLE refunds ADD COLUMN paid_session_id INTEGER DEFAULT NULL")
         if "unit" not in {r[1] for r in con.execute("PRAGMA table_info(receipt_items)")}:
             con.execute("ALTER TABLE receipt_items ADD COLUMN unit TEXT DEFAULT NULL")   # 'lb' / 'kg'
+        if "gct_rate" not in {r[1] for r in con.execute("PRAGMA table_info(receipts)")}:
+            con.execute("ALTER TABLE receipts ADD COLUMN gct_rate REAL DEFAULT NULL")
         con.execute("CREATE INDEX IF NOT EXISTS idx_refunds_paid_session ON refunds(paid_session_id)")
         con.commit()
 
@@ -182,6 +185,7 @@ def save_receipt(
     cash_tendered: float = None,
     card_amount: float = None,
     change_given: float = None,
+    gct_rate: float = None,
 ) -> dict:
     """Persist a completed transaction. Returns the saved receipt dict
     including the auto-generated receipt_number.
@@ -196,11 +200,11 @@ def save_receipt(
             """INSERT INTO receipts
                (receipt_number, user_id, session_id, subtotal, gct_amount,
                 discount_amount, total, payment_method,
-                cash_tendered, card_amount, change_given)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                cash_tendered, card_amount, change_given, gct_rate)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             (receipt_number, user_id, session_id, subtotal, gct_amount,
              discount_amount, total, payment_method,
-             cash_tendered, card_amount, change_given)
+             cash_tendered, card_amount, change_given, gct_rate)
         )
         receipt_id = cur.lastrowid
         con.executemany(

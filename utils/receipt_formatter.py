@@ -314,7 +314,9 @@ def format_sale_lines(receipt: dict, biz: dict, currency: str = "$",
 
     lines.append((_div(w), "div"))
     lines.append((_right("Subtotal:", _cur(receipt["subtotal"], currency), w), "normal"))
-    lines.append((_right("GCT (16.5%):", _cur(receipt["gct_amount"], currency), w), "normal"))
+    rate = receipt.get("gct_rate")           # not recorded on older sales: print no percentage
+    label = "GCT:" if rate is None else f"GCT ({round(rate * 100, 2):g}%):"
+    lines.append((_right(label, _cur(receipt["gct_amount"], currency), w), "normal"))
     if receipt.get("discount_amount", 0) > 0:
         lines.append((_right("Discount:", f"-{_cur(receipt['discount_amount'], currency)}", w), "normal"))
     lines.append((_right("TOTAL:", _cur(receipt["total"], currency), w), "total"))

@@ -942,6 +942,7 @@ class CashierWindow(BaseWindow):
             "price":            price,
             "cost":             cost,
             "gct":              gct,
+            "gct_rate":         self._gct_rate,   # printed on the receipt
             "gct_applicable":   product["gct_applicable"],
             "disc_level_id":    product.get("effective_discount_level1_id"),
             "disc_level2_id":   product.get("effective_discount_level2_id"),

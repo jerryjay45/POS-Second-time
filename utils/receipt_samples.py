@@ -4,12 +4,14 @@ Kinds: sale, void, refund, and the three session reports (report_full, report_pr
 report_summary) - REPORT_KINDS."""
 from __future__ import annotations
 
+from core.db_config import gct_rate
+
 
 def sample_receipt() -> dict:
     return {
         "id": 0, "user_id": None, "receipt_number": "01-0001",
         "created_at": "2026-10-16 10:30:00", "payment_method": "cash",
-        "cashier_name": "SAMPLE CASHIER", "status": "completed",
+        "cashier_name": "SAMPLE CASHIER", "status": "completed", "gct_rate": gct_rate(),
         "subtotal": 4300.0, "gct_amount": 0.0, "discount_amount": 100.0, "total": 4200.0,
         "cash_tendered": 5000.0, "change_given": 800.0, "card_amount": None,
         "items": [
