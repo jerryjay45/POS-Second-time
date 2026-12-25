@@ -16,7 +16,7 @@ Usage:
 
 import sqlite3
 
-from utils.quantity import clean_qty
+from utils.quantity import clean_qty, qty_unit
 from ui.shared.qty_spinbox import QtySpinBox
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -33,13 +33,14 @@ from ui.shared.theme import (
 )
 from utils.currency import format_currency
 from core.db_products import (
-    get_product_by_id, add_product, update_product, delete_product,
+    get_product_by_id, get_group_members, add_product, update_product, delete_product,
     get_groups, get_variant_groups, get_variant_group_by_id, add_variant_group,
     update_alias_group, update_variant_group, adjust_variant_group_stock,
     get_discount_levels, cascade_single_cost_to_cases, adjust_stock,
     save_product, get_pack_info,
 )
 from core import case_pricing as cp
+from ui.supervisor.barcode_check import BarcodeWarning
 from ui.supervisor.packaging_panels import AddSinglePanel, AddCasePanel, CasePriceRule, JoinGroupDialog
 from core.db_config import get as cfg_get
 from config import DB_PRODUCTS
@@ -60,6 +61,7 @@ class ProductDialog(QDialog):
         super().__init__(parent)
         self.user = user
         self._editing_product_id = editing_id
+        self._kept_price = 0.0
         self.setModal(True)
         self.setMinimumSize(820, 560)
         self.setMaximumSize(980, 720)
@@ -87,6 +89,11 @@ class ProductDialog(QDialog):
         if (event.type() == QEvent.Type.KeyPress and isinstance(obj, QLineEdit)
                 and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
                 and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier)):
+            warnings = (self.barcode_warning, self.single_panel.barcode_warning,
+                        self.addcase_panel.barcode_warning)
+            if any(obj is w.edit and w.check() for w in warnings):
+                obj.selectAll()      # stay here, so the next scan replaces the taken barcode
+                return True
             self._focus_next_field()
             return True
         return super().eventFilter(obj, event)
@@ -102,7 +109,7 @@ class ProductDialog(QDialog):
                 return
             if isinstance(w, QLineEdit) and not w.isReadOnly():
                 return
-            if isinstance(w, (QComboBox, QAbstractSpinBox)):
+            if isinstance(w, (QComboBox, QAbstractSpinBox)) and w is not self.f_sold_by:   # rarely changed
                 return
 
     # ================================================================
@@ -227,6 +234,9 @@ class ProductDialog(QDialog):
         self.f_name    = self._field("Name",    "e.g. COCA COLA 330ML")
         for lbl, inp in [self.f_barcode, self.f_name]:
             left_col.addWidget(lbl); left_col.addWidget(inp)
+            if inp is self.f_barcode[1]:
+                self.barcode_warning = BarcodeWarning(inp, lambda: self._editing_product_id)
+                left_col.addWidget(self.barcode_warning)
 
         # ── Section 2: Pricing (left column) ──────────────────────────
         left_col.addSpacing(4)
@@ -234,21 +244,39 @@ class ProductDialog(QDialog):
         left_col.addSpacing(2)
         left_col.addWidget(_section("Pricing"))
 
+        price_row = QHBoxLayout(); price_row.setSpacing(8)
+        unit_col, cost_col, sell_col = QVBoxLayout(), QVBoxLayout(), QVBoxLayout()
+        for col in (unit_col, cost_col, sell_col):
+            col.setSpacing(4)
+            price_row.addLayout(col, stretch=1)
+        unit_col.addWidget(self._flabel("Sold by"))
+        self.f_sold_by = QComboBox(); self.f_sold_by.setFixedHeight(34)
+        self.f_sold_by.setStyleSheet(self._combo_style())
+        for text, unit in (("Each", None), ("Weight: lb", "lb"), ("Weight: kg", "kg")):
+            self.f_sold_by.addItem(text, unit)
+        self.f_sold_by.setToolTip("Weighed products are priced, costed and stocked per lb or kg")
+        self.f_sold_by.currentIndexChanged.connect(self._on_sold_by_changed)
+        unit_col.addWidget(self.f_sold_by)
+
         self.f_cost = self._field("Cost", "0.00")
+        self.f_cost[1].setFixedHeight(36); self.f_sold_by.setFixedHeight(36)
         self.f_cost[1].setValidator(QDoubleValidator(0, 999999, 2))
         self.f_cost[1].textChanged.connect(self._calc_selling_price)
-        left_col.addWidget(self.f_cost[0]); left_col.addWidget(self.f_cost[1])
+        cost_col.addWidget(self.f_cost[0]); cost_col.addWidget(self.f_cost[1])
 
-        left_col.addWidget(self._flabel("Selling Price"))
+        sell_col.addWidget(self._flabel("Selling Price"))
         self.f_price = QLineEdit(); self.f_price.setReadOnly(True); self.f_price.setFixedHeight(36)
-        self.f_price.setPlaceholderText("Enter a cost above to calculate")
+        self.f_price.setMinimumWidth(110)
+        self.f_price.setPlaceholderText("Needs cost")
         self.f_price.setStyleSheet(
             f"QLineEdit{{background:#0d1a10;color:{GREEN};border:1px solid #1a3a20;"
             f"border-radius:6px;padding:0 10px;font-size:14px;font-weight:700;}}"
             f"QLineEdit::placeholder{{color:#5c7a68;font-weight:500;}}"
         )
         self.f_price_hint = QLabel(""); self.f_price_hint.setStyleSheet(f"color:{MUTED};font-size:10px;")
-        left_col.addWidget(self.f_price); left_col.addWidget(self.f_price_hint)
+        sell_col.addWidget(self.f_price)
+        left_col.addLayout(price_row)
+        left_col.addWidget(self.f_price_hint)
 
         left_col.addSpacing(2)
         left_col.addWidget(self._flabel("Product Group"))
@@ -273,7 +301,7 @@ class ProductDialog(QDialog):
 
         # ── Section 3: Discounts (right column) ───────────────────────
         right_col.addWidget(_section("Discounts"))
-        disc_row = QHBoxLayout(); disc_row.setSpacing(8)
+        disc_row = QVBoxLayout(); disc_row.setSpacing(8)
         d1_col = QVBoxLayout(); d1_col.setSpacing(4)
         d2_col = QVBoxLayout(); d2_col.setSpacing(4)
 
@@ -380,7 +408,7 @@ class ProductDialog(QDialog):
         self.f_case_cost_hint.setStyleSheet(f"color:{MUTED};font-size:10px;")
         m1_left.addWidget(self.f_case_cost_hint)
         m1_left.addWidget(self._flabel("Units per Case"))
-        self.f_case_qty = QSpinBox(); self.f_case_qty.setMinimum(1); self.f_case_qty.setMaximum(9999)
+        self.f_case_qty = QtySpinBox(maximum=9999)
         self.f_case_qty.setStyleSheet(self._input_style())
         self.f_case_qty.valueChanged.connect(self._on_case_parent_changed)
         m1_left.addWidget(self.f_case_qty)
@@ -461,7 +489,7 @@ class ProductDialog(QDialog):
         self.case_grp_info_lbl.setWordWrap(True)
         m2_left.addWidget(self.case_grp_info_lbl)
         m2_left.addWidget(self._flabel("Units per Case (for this product)"))
-        self.f_case_qty2 = QSpinBox(); self.f_case_qty2.setMinimum(1); self.f_case_qty2.setMaximum(9999)
+        self.f_case_qty2 = QtySpinBox(maximum=9999)
         self.f_case_qty2.setStyleSheet(self._input_style())
         self.f_case_qty2.valueChanged.connect(self._on_case_variant_group_changed)
         m2_left.addWidget(self.f_case_qty2)
@@ -522,6 +550,10 @@ class ProductDialog(QDialog):
         # ── Add Single / Add Case panels (ui/supervisor/packaging_panels.py) ──
         self.single_panel = AddSinglePanel(); self.single_panel.setVisible(False)
         self.addcase_panel = AddCasePanel();  self.addcase_panel.setVisible(False)
+        for panel in (self.single_panel, self.addcase_panel):
+            # their new barcode mustn't be the one in this product's own Barcode box either
+            panel.barcode_warning.other_box = self.f_barcode[1]
+            self.f_barcode[1].textChanged.connect(panel.barcode_warning.check)
         self.single_panel.unlink_btn.clicked.connect(self._unlink)
         lay.addWidget(self.single_panel)
         lay.addWidget(self.addcase_panel)
@@ -533,6 +565,7 @@ class ProductDialog(QDialog):
         self.stock_section.setVisible(False)
         self.stock_section.setStyleSheet(f"background:transparent;")
         sl = QVBoxLayout(self.stock_section); sl.setContentsMargins(0,0,0,0); sl.setSpacing(6)
+        sl.addWidget(_divider())
         sl.addWidget(_section("Stock Adjustment"))
 
         self.stock_current_lbl = QLabel("Current stock: —")
@@ -541,7 +574,10 @@ class ProductDialog(QDialog):
 
         adj_row = QHBoxLayout(); adj_row.setSpacing(8)
         self.stock_qty = QtySpinBox(maximum=99999); self.stock_qty.setFixedHeight(34)
-        self.stock_qty.setStyleSheet("QDoubleSpinBox{padding:0 6px;}")
+        self.stock_qty.setStyleSheet(
+            f"QDoubleSpinBox{{background:{WHITE};color:{DARK_CARD};border:1px solid {BORDER};"
+            f"border-radius:7px;padding:0 8px;}} QDoubleSpinBox:focus{{border-color:{AMBER};}}")
+        self.stock_qty.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         self.stock_reason = QComboBox(); self.stock_reason.setFixedHeight(34)
         self.stock_reason.setStyleSheet(self._combo_style())
         for r in ["Restock", "Damaged", "Correction", "Other"]:
@@ -570,7 +606,9 @@ class ProductDialog(QDialog):
         stock_btn_row.addWidget(self.stock_add_btn, stretch=1)
         stock_btn_row.addWidget(self.stock_remove_btn, stretch=1)
         sl.addLayout(stock_btn_row)
-        lay.addWidget(self.stock_section)
+        right_col.addSpacing(4)
+        right_col.addWidget(self.stock_section)
+        right_col.addStretch()
 
         lay.addStretch()
 
@@ -580,6 +618,7 @@ class ProductDialog(QDialog):
 
     def _reset_form(self):
         self._editing_product_id = None
+        self._kept_price = 0.0
         self.title_lbl.setText("➕  Add Product")
         self.delete_btn.setVisible(False)
         for _, inp in [self.f_barcode, self.f_name, self.f_cost]:
@@ -602,6 +641,8 @@ class ProductDialog(QDialog):
         self.case_mode_linked.setChecked(True)
         self.case_mode_variant.setChecked(False)  # no auto-exclusivity now that these are checkboxes, not radios
         self.f_case_qty2.setValue(1)
+        self.f_sold_by.setEnabled(True)
+        self.f_sold_by.setCurrentIndex(0)
         self.pool_restock_qty.setValue(1)
         self.pool_restock_feedback.setText("")
         self.case_grp_info_lbl.setText("")
@@ -615,6 +656,7 @@ class ProductDialog(QDialog):
         if not p:
             return
         self._editing_product_id = pid
+        self._kept_price = p["effective_selling_price"] or 0.0
         self.title_lbl.setText("✎  Edit Product")
         self.delete_btn.setVisible(True)
         self.f_barcode[1].setText(p["barcode"])
@@ -622,6 +664,7 @@ class ProductDialog(QDialog):
         self.f_cost[1].setText(str(p["effective_cost"]))
         self.f_price.setText(f"{format_currency(p['effective_selling_price'])}")
         self.t_gct.setChecked(bool(p["gct_applicable"]))
+        self.f_sold_by.setCurrentIndex(max(0, self.f_sold_by.findData(p.get("sold_by"))))
         self.t_case.setChecked(bool(p["is_case"]) and p.get("case_master") != "case")
         if p["is_case"] and p.get("case_master") != "case":
             is_variant_mode = bool(p.get("case_variant_group_id"))
@@ -684,11 +727,11 @@ class ProductDialog(QDialog):
         stock = p.get("effective_stock", 0)
         if p.get("variant_group_id"):
             self.stock_current_lbl.setText(
-                f"Current stock: {stock} unit{'s' if stock != 1 else ''}  "
+                f"Current stock: {stock} {p.get('sold_by') or ('unit' if stock == 1 else 'units')}  "
                 f"(shared with {p.get('variant_group_name', 'variant group')})"
             )
         else:
-            self.stock_current_lbl.setText(f"Current stock: {stock} unit{'s' if stock != 1 else ''}")
+            self.stock_current_lbl.setText(f"Current stock: {stock} {p.get('sold_by') or ('unit' if stock == 1 else 'units')}")
         self.stock_qty.setValue(1)
         self.stock_reason.setCurrentIndex(0)
         self.stock_section.setVisible(not p["is_case"])
@@ -715,7 +758,7 @@ class ProductDialog(QDialog):
                 cb.setEnabled(False)
             self.f_alias_group.setEnabled(False); self.f_variant_group.setEnabled(False)
         elif role == "single_master":
-            cases = "; ".join(f"{c['name']} ×{c['case_qty']}" for c in info["cases"])
+            cases = "; ".join(f"{c['name']} ×{c['case_qty']:g}{' ' + p['sold_by'] if p.get('sold_by') else ''}" for c in info["cases"])
             self.pack_note.setText(f"Cases of this single: {cases}. Their prices follow it.")
             self.pack_note.setVisible(True)
             self.addcase_panel.show_existing(info["cases"])
@@ -809,6 +852,7 @@ class ProductDialog(QDialog):
 
         kwargs = dict(
             barcode=barcode, name=name,
+            sold_by=self.f_sold_by.currentData(),
             cost=cost, selling_price=selling_price,
             group_id=group_id,
             alias_group_id=alias_group_id,
@@ -961,7 +1005,7 @@ class ProductDialog(QDialog):
         adjust_stock(self._editing_product_id, qty, reason, self.user["id"])
         p = get_product_by_id(self._editing_product_id)
         stock = p["effective_stock"] if p else 0
-        self.stock_current_lbl.setText(f"Current stock: {stock} unit{'s' if stock != 1 else ''}")
+        self.stock_current_lbl.setText(f"Current stock: {stock} {p.get('sold_by') or ('unit' if stock == 1 else 'units')}")
         self.stock_qty.setValue(1)
 
     def _stock_remove(self):
@@ -971,7 +1015,7 @@ class ProductDialog(QDialog):
         adjust_stock(self._editing_product_id, -qty, reason, self.user["id"])
         p = get_product_by_id(self._editing_product_id)
         stock = p["effective_stock"] if p else 0
-        self.stock_current_lbl.setText(f"Current stock: {stock} unit{'s' if stock != 1 else ''}")
+        self.stock_current_lbl.setText(f"Current stock: {stock} {p.get('sold_by') or ('unit' if stock == 1 else 'units')}")
         self.stock_qty.setValue(1)
 
     # ================================================================
@@ -990,7 +1034,9 @@ class ProductDialog(QDialog):
 
     def _get_selling_price(self, cost, group_id):
         m = self._group_markup(group_id)
-        return round(cost * (1 + m), 2) if m and cost else cost
+        if not cost:
+            return self._kept_price
+        return round(cost * (1 + m), 2) if m else cost
 
     def _group_markup(self, group_id) -> float:
         if not group_id: return 0.0
@@ -1112,7 +1158,8 @@ class ProductDialog(QDialog):
         self.made_of.model().item(0).setEnabled(self.t_add_single.isEnabled())   # a linked case can't be re-made
         self.t_add_case.setVisible(not is_case)
         self.group_box.setVisible(not is_case)
-        self.f_cost[0].setText("Cost of the whole case" if is_case else "Cost")
+        unit = self.f_sold_by.currentData()
+        self.f_cost[0].setText("Cost of the whole case" if is_case else f"Cost per {unit}" if unit else "Cost")
 
     def _current_cost_price(self) -> tuple[float, float]:
         try:
@@ -1203,6 +1250,22 @@ class ProductDialog(QDialog):
 
     # ── Mode 1 helpers ────────────────────────────────────────────────────────
 
+    def _on_sold_by_changed(self, *_):
+        """Show the unit beside the cost and the size of a case."""
+        unit = self.f_sold_by.currentData()
+        if not self._is_case_type():
+            self.f_cost[0].setText(f"Cost per {unit}" if unit else "Cost")
+        else:
+            self.f_cost[0].setText("Cost of the whole case")
+        for box in (self.f_case_qty, self.f_case_qty2, self.single_panel.units, self.addcase_panel.units):
+            box.setSuffix(f" {unit}" if unit else "")
+
+    def _follow_unit(self, unit, locked: bool):
+        """A case is measured the way what it's made of is."""
+        if locked:
+            self.f_sold_by.setCurrentIndex(max(0, self.f_sold_by.findData(unit)))
+        self.f_sold_by.setEnabled(not locked)
+
     def _populate_case_parents(self, select_id: int = None):
         self.f_case_parent.exclude_id(self._editing_product_id)
         self.f_case_parent.set_value(select_id)
@@ -1217,6 +1280,9 @@ class ProductDialog(QDialog):
     def _on_case_parent_changed(self):
         parent_id = self.f_case_parent.selected_id()
         qty = self.f_case_qty.value()
+        if self.t_case.isChecked() and not self._case_is_variant_mode():
+            linked = get_product_by_id(parent_id) if parent_id else None
+            self._follow_unit(linked["sold_by"] if linked else None, linked is not None)
         if parent_id is None:
             self.f_case_cost_hint.setText("Cost will be set manually from the Cost field above.")
             self.f_group.setEnabled(True)
@@ -1271,7 +1337,7 @@ class ProductDialog(QDialog):
             else "Parent stock"
         cases_avail = int(max(0, stock) // qty)
         remainder   = clean_qty(max(0, stock) % qty)
-        txt = (f"{whose}: {stock} unit{'s' if stock != 1 else ''}  →  "
+        txt = (f"{whose}: {stock} {self.f_sold_by.currentData() or ('unit' if stock == 1 else 'units')}  →  "
                f"~{cases_avail} case{'s' if cases_avail != 1 else ''} available")
         if stock < 0:
             txt += f"  (oversold by {-stock})"
@@ -1286,12 +1352,17 @@ class ProductDialog(QDialog):
         p = get_product_by_id(self.f_case_parent.selected_id()) if self.f_case_parent.selected_id() else None
         return "the group's stock" if p and p.get("variant_group_id") else "parent stock"
 
+    def _cases_text(self, cases: int) -> str:
+        """'3 cases × 24', as the Stock tab records it."""
+        size = qty_unit(self.f_case_qty.value() or 1, self.f_sold_by.currentData())
+        return f"{cases} case{'' if cases == 1 else 's'} × {size}"
+
     def _case_restock_add(self):
         parent_id = self.f_case_parent.selected_id()
         if not parent_id: return
         cases = self.case_restock_qty.value()
         units = cases * (self.f_case_qty.value() or 1)
-        adjust_stock(parent_id, units, "Restock (case)", self.user["id"])
+        adjust_stock(parent_id, units, f"Restock: {self._cases_text(cases)}", self.user["id"])
         self._refresh_case_stock_lbl()
         self.case_restock_feedback.setStyleSheet(f"color:{GREEN};font-size:10px;font-weight:600;")
         self.case_restock_feedback.setText(
@@ -1302,7 +1373,7 @@ class ProductDialog(QDialog):
         if not parent_id: return
         cases = self.case_restock_qty.value()
         units = cases * (self.f_case_qty.value() or 1)
-        adjust_stock(parent_id, -units, "Correction (case)", self.user["id"])
+        adjust_stock(parent_id, -units, f"Correction: {self._cases_text(cases)}", self.user["id"])
         self._refresh_case_stock_lbl()
         self.case_restock_feedback.setStyleSheet(f"color:{AMBER_TEXT_ON_LIGHT};font-size:10px;font-weight:600;")
         self.case_restock_feedback.setText(
@@ -1327,6 +1398,10 @@ class ProductDialog(QDialog):
             return
         g = get_variant_group_by_id(gid)
         if not g: return
+        if self._case_is_variant_mode():
+            members = get_group_members("variant", gid)
+            self._follow_unit(get_product_by_id(members[0]["id"])["sold_by"] if members else None,
+                              bool(members))
         qty = self.f_case_qty2.value() or 1
         v = self.case_rule2.values()
         try:
@@ -1350,7 +1425,7 @@ class ProductDialog(QDialog):
             + price_line)
         stock = g["stock"]
         self.pool_stock_lbl.setText(
-            f"Group stock: {stock} unit{'s' if stock != 1 else ''} available "
+            f"Group stock: {stock} {self.f_sold_by.currentData() or ('unit' if stock == 1 else 'units')} available "
             f"(~{int(stock // qty)} case{'s' if int(stock // qty) != 1 else ''})")
         self.pool_restock_add_btn.setEnabled(True)
         self.pool_restock_remove_btn.setEnabled(True)
@@ -1487,12 +1562,14 @@ class ProductDialog(QDialog):
         fl.addWidget(self._flabel("Min Qty:"))
         qty = QSpinBox(); qty.setMinimum(1); qty.setMaximum(9999)
         qty.setFixedHeight(30); qty.setFixedWidth(70)
+        qty.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         qty.setStyleSheet(_spinbox_css)
         fl.addWidget(qty)
         fl.addWidget(self._flabel("Discount %:"))
         pct = QDoubleSpinBox(); pct.setMinimum(0.1); pct.setMaximum(99.9)
         pct.setDecimals(1); pct.setSuffix("%")
         pct.setFixedHeight(30); pct.setFixedWidth(80)
+        pct.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         pct.setStyleSheet(_spinbox_css)
         fl.addWidget(pct); fl.addStretch()
         setattr(self, f"f_disc{tier}_qty", qty)

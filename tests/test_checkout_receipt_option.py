@@ -79,9 +79,9 @@ class SendsOnlyWhatIsNeeded(unittest.TestCase):
         self._o = (PM._queue_job, PM._auto_print_background, PM._auto_print, PM.print_pickup, PM._save_text)
         PM._queue_job = lambda printer, text, build, cash_drawer=False, label="": self.jobs.append(
             ("queue", text, build, cash_drawer))
-        PM._auto_print_background = lambda text, lines=None, cash_drawer=False: (
+        PM._auto_print_background = lambda text, lines=None, cash_drawer=False, **kw: (
             self.jobs.append(("print", text, None, cash_drawer)), True)[1]
-        PM._auto_print = lambda text, parent=None, lines=None, cash_drawer=False, copies=None: (
+        PM._auto_print = lambda text, parent=None, lines=None, cash_drawer=False, copies=None, **kw: (
             self.jobs.append(("print", text, None, cash_drawer)), True)[1]
         PM.print_pickup = lambda receipt, test=False: (self.pickups.append(receipt), False)[1]
         PM._save_text = lambda folders, name, text: self.saved.append(name)

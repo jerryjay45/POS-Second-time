@@ -24,6 +24,21 @@ def fmt_qty(q) -> str:
     return str(clean_qty(q))
 
 
+LB_PER_KG = 2.20462262
+
+
+def convert_weight(q: float, from_unit: str, to_unit: str) -> int | float:
+    """A weight in 'lb' or 'kg' expressed in the other, to three decimals."""
+    if from_unit == to_unit:
+        return clean_qty(q)
+    return clean_qty(q * LB_PER_KG if from_unit == "kg" else q / LB_PER_KG)
+
+
+def qty_unit(q, unit: str | None) -> str:
+    """'3' for pieces, '2.35 lb' for weighed goods."""
+    return f"{fmt_qty(q)} {unit}" if unit else fmt_qty(q)
+
+
 def parse_qty(text: str) -> float | None:
     """What a person typed ('3.5', ' .5 ', '3,5'), or None if it isn't a number."""
     t = (text or "").strip().replace(",", ".")

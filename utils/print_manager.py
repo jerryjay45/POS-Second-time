@@ -122,7 +122,7 @@ def _finalize(lines: list) -> list:
         return lines
 
 
-def _prepare_print(text: str, lines: list | None, copies: int | None = None):
+def _prepare_print(text: str, lines: list | None, copies: int | None = None, logo: bool = False):
     """Main-thread half of a print: read the settings (database access stays
     on this thread). Returns (printer, build) where `build` is a zero-argument
     function that makes the ESC/POS byte stream, or None for plain text.
@@ -146,7 +146,11 @@ def _prepare_print(text: str, lines: list | None, copies: int | None = None):
         font, heading, total = lay.font, lay.heading_size, lay.total_size
         build = lambda: build_escpos_bytes(lines, cut=has_cutter, font=font,
                                            heading=heading, total=total)
-    return ThermalPrinter.from_config(copies), build
+    printer = ThermalPrinter.from_config(copies)
+    if logo:
+        from utils import receipt_logo
+        printer.logo = receipt_logo.for_print(mode)     # settings are read here, on the GUI thread
+    return printer, build
 
 
 def _drawer_when(enabled: bool):
@@ -182,7 +186,7 @@ def _send_to_printer(printer, text: str, build, cash_drawer):
 
 
 def _auto_print(text: str, parent=None, lines: list | None = None,
-                cash_drawer: bool = False, copies: int | None = None) -> bool:
+                cash_drawer: bool = False, copies: int | None = None, logo: bool = False) -> bool:
     """
     Print without a dialog using the configured receipt printer
     (raw passthrough or raster, per receipt_printer_mode). Blocks until the
@@ -207,7 +211,7 @@ def _auto_print(text: str, parent=None, lines: list | None = None,
     """
     from utils.thermal_printer import PrinterError
     try:
-        printer, build = _prepare_print(text, lines, copies)
+        printer, build = _prepare_print(text, lines, copies, logo)
         _send_to_printer(printer, text, build, cash_drawer)
         return True
     except PrinterError as e:
@@ -299,12 +303,12 @@ def _drawer_only_background(cash_drawer) -> bool:
 
 
 def _auto_print_background(text: str, lines: list | None = None,
-                           cash_drawer: bool = False) -> bool:
+                           cash_drawer: bool = False, logo: bool = False) -> bool:
     """Queue a raw-mode print on the worker thread and return immediately.
     Returns True if the job was queued (not whether it printed — a failure
     is reported later with the same "Printer Error" box)."""
     try:
-        printer, build = _prepare_print(text, lines)   # config reads stay on the GUI thread
+        printer, build = _prepare_print(text, lines, logo=logo)   # config reads stay on the GUI thread
         _queue_job(printer, text, build, cash_drawer)
         return True
     except Exception as e:
@@ -410,9 +414,9 @@ def print_receipt(receipt: dict, parent=None, print_it: bool = True) -> bool:
             ok = _drawer_only_background(cash_drawer)
         elif cfg_get("receipt_printer_mode", "raw").strip() == "raw":
             # Checkout path: don't make the cashier wait for the printer.
-            ok = _auto_print_background(text, lines=lines, cash_drawer=cash_drawer)
+            ok = _auto_print_background(text, lines=lines, cash_drawer=cash_drawer, logo=True)
         else:
-            ok = _auto_print(text, parent, lines=lines, cash_drawer=cash_drawer)
+            ok = _auto_print(text, parent, lines=lines, cash_drawer=cash_drawer, logo=True)
         # Second printer at the serving station. Never affects the cashier receipt's result.
         print_pickup(receipt)
         return ok
@@ -609,7 +613,7 @@ def reprint_receipt(receipt_number: str, parent=None) -> bool:
         cashier_folder = _cashier_folder_by_user_id(receipt.get("user_id"))
         _save_text([cashier_folder, "transactions"],
                    f"reprint_{_safe_num(receipt['receipt_number'])}_{_stamp()}.txt", text)
-        return _auto_print(text, parent, lines=lines, cash_drawer=False)
+        return _auto_print(text, parent, lines=lines, cash_drawer=False, logo=True)
     except Exception as e:
         print(f"[PrintManager] reprint_receipt error: {e}")
         return False
@@ -617,7 +621,7 @@ def reprint_receipt(receipt_number: str, parent=None) -> bool:
 
 def print_lines(lines: list, parent=None, *, finish: bool = True,
                 feed_override=None, margin_override=None, cash_drawer: bool = False,
-                wait: bool = False) -> bool:
+                wait: bool = False, logo: bool = False) -> bool:
     """Print an arbitrary list of (text, kind) lines — used by the test receipt and
     the calibration wizard.
 
@@ -640,8 +644,8 @@ def print_lines(lines: list, parent=None, *, finish: bool = True,
         text = "\n".join(t for t, _k in lines)
         raw = cfg_get("receipt_printer_mode", "raw").strip() == "raw"
         if raw and not wait:
-            return _auto_print_background(text, lines=lines, cash_drawer=cash_drawer)
-        return _auto_print(text, parent, lines=lines, cash_drawer=cash_drawer)
+            return _auto_print_background(text, lines=lines, cash_drawer=cash_drawer, logo=logo)
+        return _auto_print(text, parent, lines=lines, cash_drawer=cash_drawer, logo=logo)
     except Exception as e:
         print(f"[PrintManager] print_lines error: {e}")
         return False
@@ -658,7 +662,8 @@ def print_test_receipt(parent=None, kind: str = "sale") -> bool:
     try:
         biz, currency = _get_biz_and_currency()
         kick = _drawer_when(kind == "sale" and cfg_get("cash_drawer_kick_on_cash_sale", "0").strip() == "1")
-        return print_lines(preview_lines(kind, biz, currency), parent, cash_drawer=kick)
+        return print_lines(preview_lines(kind, biz, currency), parent, cash_drawer=kick,
+                           logo=kind == "sale")
     except Exception as e:
         print(f"[PrintManager] print_test_receipt error: {e}")
         return False

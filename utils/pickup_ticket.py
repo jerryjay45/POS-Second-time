@@ -95,10 +95,10 @@ def format_pickup_lines(receipt: dict, settings: dict[str, str], width: int) -> 
     for item in receipt.get("items", []):
         qty = item.get("quantity", 1)
         try:
-            total_qty += float(qty)
+            total_qty += 1 if item.get("unit") else float(qty)     # a weighed line is one item
         except (TypeError, ValueError):
             pass
-        prefix = f"{_qty(qty)} x "
+        prefix = f"{_qty(qty)} {item['unit']}  " if item.get("unit") else f"{_qty(qty)} x "
         wrapped = textwrap.wrap(str(item.get("product_name", "")), max(8, w - len(prefix)),
                                 break_long_words=True) or [""]
         lines.append((prefix + wrapped[0], item_kind))

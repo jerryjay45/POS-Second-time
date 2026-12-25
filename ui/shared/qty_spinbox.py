@@ -26,5 +26,5 @@ class QtySpinBox(QDoubleSpinBox):
         return fmt_qty(value)
 
     def valueFromText(self, text: str) -> float:
-        v = parse_qty(text)
+        v = parse_qty(text.removeprefix(self.prefix()).removesuffix(self.suffix()))
         return self.minimum() if v is None else v

@@ -103,7 +103,7 @@ class TheSetting(unittest.TestCase):
         """print_receipt -> the queued/auto job carries 'before' or 'after'."""
         seen = []
         orig = PM._auto_print_background
-        PM._auto_print_background = lambda text, lines=None, cash_drawer=False: (seen.append(cash_drawer), True)[1]
+        PM._auto_print_background = lambda text, lines=None, cash_drawer=False, **kw: (seen.append(cash_drawer), True)[1]
         orig_pick = PM.print_pickup
         PM.print_pickup = lambda receipt, test=False: False
         import utils.receipt_formatter as RF

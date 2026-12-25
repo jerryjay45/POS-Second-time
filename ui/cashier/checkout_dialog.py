@@ -446,6 +446,7 @@ class CheckoutDialog(QDialog):
                     "barcode":         ci.get("barcode", ""),
                     "product_name":    line_name(ci),
                     "quantity":        ci["qty"],
+                    "unit":            ci.get("sold_by"),
                     "unit_price":      ci["price"],
                     "discount_amount": ci.get("discount_applied", 0.0) * ci["qty"],
                     "gct_amount":      ci["gct"] * ci["qty"],
@@ -464,6 +465,9 @@ class CheckoutDialog(QDialog):
                 cash_tendered   = cash_tendered if self._method in ("cash","split") else None,
                 card_amount     = card_amount,
                 change_given    = max(0, change),
+                # the rate the cart lines were worked out with
+                gct_rate        = next((ci["gct_rate"] for ci in self.cart
+                                        if ci.get("gct") and "gct_rate" in ci), self._gct_rate),
             )
             self.last_txn_id = receipt["receipt_number"]
         except Exception as e:

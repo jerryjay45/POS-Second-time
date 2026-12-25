@@ -24,7 +24,7 @@ text, kind in format_*_lines()); the plain-text behaviour is unchanged.
 
 from __future__ import annotations
 import re
-from utils.quantity import clean_qty, fmt_qty
+from utils.quantity import clean_qty, fmt_qty, qty_unit
 from datetime import datetime
 
 Line = tuple[str, str]   # (text, kind)
@@ -146,7 +146,7 @@ def _cur(amount: float, symbol: str = "$") -> str:
 # LINE ITEMS section, a product still sits under its receipt heading.
 _ROW_INDENT = 4
 
-def _item_rows(name: str, qty, total_str: str, width: int) -> list[str]:
+def _item_rows(name: str, qty, total_str: str, width: int, unit: str | None = None) -> list[str]:
     """The lines for one product: its full name (wrapped, never cut), then a line with the
     quantity on the left and the total on the right.
 
@@ -156,19 +156,19 @@ def _item_rows(name: str, qty, total_str: str, width: int) -> list[str]:
 
     Squeezing the name onto the same line as the numbers is what cut names short on narrow
     paper ("JUICE BOX" for "JUICE BOX 200ML"), so the name always gets the full width."""
-    qty_str = fmt_qty(qty)
+    qty_str = f"{fmt_qty(qty)} {unit}" if unit else f"{fmt_qty(qty)}x"
     indent  = " " * _ROW_INDENT
     avail   = max(8, width - _ROW_INDENT)
     out: list[str] = [indent + part for part in _wrap_hard(name, avail)]
     # qty + total line: indented under the name, but never so far that it overflows
     pad = max(0, min(2 * _ROW_INDENT, width - len(qty_str) - 1 - len(total_str) - 1))
-    out.append(_right(f"{' ' * pad}{qty_str}x", total_str, width))
+    out.append(_right(f"{' ' * pad}{qty_str}", total_str, width))
     return out
 
 
 def _item_cells(item: dict, currency: str) -> tuple[str, str, str, str]:
     """The four printed values of a sale item: qty, unit price, GCT, line total."""
-    return (fmt_qty(item["quantity"]), _cur(item["unit_price"], currency),
+    return (fmt_qty(item["quantity"]) + (item.get("unit") or ""), _cur(item["unit_price"], currency),
             _cur(item.get("gct_amount", 0), currency), _cur(item["line_total"], currency))
 
 
@@ -314,7 +314,9 @@ def format_sale_lines(receipt: dict, biz: dict, currency: str = "$",
 
     lines.append((_div(w), "div"))
     lines.append((_right("Subtotal:", _cur(receipt["subtotal"], currency), w), "normal"))
-    lines.append((_right("GCT (16.5%):", _cur(receipt["gct_amount"], currency), w), "normal"))
+    rate = receipt.get("gct_rate")           # not recorded on older sales: print no percentage
+    label = "GCT:" if rate is None else f"GCT ({round(rate * 100, 2):g}%):"
+    lines.append((_right(label, _cur(receipt["gct_amount"], currency), w), "normal"))
     if receipt.get("discount_amount", 0) > 0:
         lines.append((_right("Discount:", f"-{_cur(receipt['discount_amount'], currency)}", w), "normal"))
     lines.append((_right("TOTAL:", _cur(receipt["total"], currency), w), "total"))
@@ -382,7 +384,8 @@ def format_void_lines(receipt: dict, biz: dict,
         for l in _wrap(item["product_name"], w):
             lines.append((l, "normal"))
         total = _cur(item["line_total"], currency)
-        lines.append((_right(f"  x{fmt_qty(item['quantity'])}", total, w), "normal"))
+        sold = qty_unit(item["quantity"], item.get("unit"))
+        lines.append((_right(f"  {sold}" if item.get("unit") else f"  x{sold}", total, w), "normal"))
 
     lines.append((_div(w), "div"))
     lines.append((_right("Original Total:", _cur(receipt["total"], currency), w), "normal"))
@@ -476,7 +479,7 @@ def _compute_product_totals(all_receipts: list) -> dict[str, dict]:
             continue
         for item in receipt.get("items", []):
             name = item["product_name"]
-            agg = product_totals.setdefault(name, {"qty": 0, "total": 0.0})
+            agg = product_totals.setdefault(name, {"qty": 0, "total": 0.0, "unit": item.get("unit")})
             agg["qty"] = clean_qty(agg["qty"] + item["quantity"])
             agg["total"] += item["line_total"]
     return product_totals
@@ -499,7 +502,7 @@ def _product_summary_section(product_totals: dict, currency: str, w: int) -> lis
                         reverse=True):
         agg   = product_totals[name]
         total = _cur(agg["total"], currency)
-        lines += [(row, "normal") for row in _item_rows(name, agg["qty"], total, w)]
+        lines += [(row, "normal") for row in _item_rows(name, agg["qty"], total, w, agg["unit"])]
     lines.append((_div(w), "div"))
     return lines
 
@@ -616,7 +619,7 @@ def format_session_lines(session: dict, totals: dict, cashier_name: str,
             lines.append((f"  {receipt['receipt_number']}  {_ts(receipt['created_at'])}", "normal"))
             for item in receipt.get("items", []):
                 total = _cur(item["line_total"], currency)
-                lines += [(row, "normal") for row in _item_rows(item["product_name"], item["quantity"], total, w)]
+                lines += [(row, "normal") for row in _item_rows(item["product_name"], item["quantity"], total, w, item.get("unit"))]
             lines.append((_right("  Receipt Total:", _cur(receipt["total"], currency), w), "normal"))
             lines.append(("", "normal"))
         lines.append((_div(w), "div"))

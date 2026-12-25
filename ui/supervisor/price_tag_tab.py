@@ -117,7 +117,7 @@ def _draw_label(painter: QPainter, rect: QRectF,
         cur_y += name_h
 
     if show_price:
-        price_str = format_currency(price)
+        price_str = format_currency(price) + (f"/{product['unit']}" if product.get("unit") else "")
         font = QFont("Arial"); font.setPointSizeF(price_pt); font.setBold(True)
         painter.setFont(font); painter.setPen(QColor("#000000"))
         price_px = painter.fontMetrics().horizontalAdvance(price_str)
@@ -469,6 +469,7 @@ class PriceTagTab(QWidget):
                 "name":           p["name"],
                 "barcode":        p.get("barcode", ""),
                 "price":          p["effective_selling_price"],
+                "unit":           None if p.get("is_case") else p.get("sold_by"),
                 "gct_applicable": bool(p.get("gct_applicable")),
                 "disc_rows":      disc_rows,
             }

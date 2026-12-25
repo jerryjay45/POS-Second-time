@@ -102,6 +102,7 @@ class ThermalPrinter:
         self._paper_width_mm = paper_width_mm
         self._columns = columns
         self._raster_pt = raster_pt          # None = fit the columns to the paper
+        self.logo = None                     # utils.receipt_logo.for_print(); sale receipts only
 
     # ── Factory ───────────────────────────────────────────────────────
 
@@ -153,8 +154,9 @@ class ThermalPrinter:
         a byte stream can't be rasterized, so this ignores print mode and
         always goes straight to the spooler.
         """
+        logo = self.logo if isinstance(self.logo, bytes) else b""
         for _ in range(self._copies):
-            self._send_raw(data)
+            self._send_raw(logo + data)
         return self
 
     def cut(self) -> "ThermalPrinter":
@@ -208,6 +210,8 @@ class ThermalPrinter:
         # The trailing newline ends the last line; the form feed is optional
         # (a roll printer has no pages — see the "form feed" setting).
         raw   = (lines + ("\n\f" if self._form_feed else "\n")).encode("ascii", errors="replace")
+        if isinstance(self.logo, bytes):
+            raw = self.logo + raw
         self._send_raw(raw)
 
     def _send_raw(self, raw: bytes):
@@ -296,6 +300,19 @@ class ThermalPrinter:
             y_start   = int(page_rect.top())  + 10
             y_max     = int(page_rect.bottom()) - 10
             y         = y_start
+
+            if isinstance(self.logo, tuple):
+                img, mm = self.logo
+                dpi   = printer.resolution()
+                paper = min(page_rect.width(), self._paper_width_mm / 25.4 * dpi)
+                w = int(min(mm / 25.4 * dpi, paper - 20))
+                h = int(w * img.height() / img.width())
+                tall = int(mm / 2 / 25.4 * dpi)      # a tall picture: limit its height instead
+                if h > tall:
+                    w, h = int(w * tall / h), tall
+                from PyQt6.QtCore import QRect
+                painter.drawImage(QRect(int(page_rect.left() + (paper - w) / 2), y, w, h), img)
+                y += h + line_h
 
             for line in text.split("\n"):
                 painter.drawText(x, y + fm.ascent(), line)
