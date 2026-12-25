@@ -727,7 +727,21 @@ def session_money(session_id: int) -> dict:
     totals = session_totals(session_id)
     tender = session_tender_summary(session_id)
     refunds = session_refunds(session_id)
+    from core.db_users import count_drawer_opens
+    with _conn() as con:
+        span = con.execute(
+            """SELECT (SELECT receipt_number FROM receipts WHERE session_id = :s ORDER BY id LIMIT 1),
+                      (SELECT receipt_number FROM receipts WHERE session_id = :s ORDER BY id DESC LIMIT 1)""",
+            {"s": session_id}).fetchone()
+        rates = [r[0] for r in con.execute(
+            "SELECT DISTINCT gct_rate FROM receipts WHERE session_id = ? AND status <> 'voided'",
+            (session_id,))]
     return {
+        "first_receipt": span[0],
+        "last_receipt":  span[1],
+        # only when every sale was charged the same known rate
+        "gct_rate":      rates[0] if len(rates) == 1 else None,
+        "no_sale_opens": count_drawer_opens(session_id),
         "gross":     round(totals["total_sales"], 2),
         "refunds":   tender["refunds"],
         "net":       tender["net"],

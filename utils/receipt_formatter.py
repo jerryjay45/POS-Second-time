@@ -508,8 +508,7 @@ def _product_summary_section(product_totals: dict, currency: str, w: int) -> lis
     if not product_totals:
         return []
     lines: list[Line] = [
-        (_center("PRODUCT SUMMARY", w), "title"),
-        (_div(w, "-"), "div"),
+        ("PRODUCT SUMMARY", "title"),
     ]
     for name in sorted(product_totals,
                         key=lambda n: product_totals[n]["total"],
@@ -527,37 +526,95 @@ def _signed(v: float, currency: str) -> str:
     return f"-{_cur(abs(v), currency)}" if v < 0 else _cur(v, currency)
 
 
+def _heading(text: str) -> list[Line]:
+    return [(text, "title")]
+
+
+def _money(label: str, amount: float, currency: str, w: int, kind: str = "normal") -> Line:
+    return (_right(label, _signed(amount, currency), w), kind)
+
+
 def _cash_drawer_section(c: dict, currency: str, w: int) -> list[Line]:
-    """Float + cash sales - cash refunds = expected; counted and variance once counted."""
-    lines: list[Line] = [(_center("CASH DRAWER", w), "title"), (_div(w, "-"), "div")]
-    lines.append((_right("Opening float:", _cur(c["float"], currency), w), "normal"))
-    lines.append((_right("Cash sales:", _cur(c["cash_sales"], currency), w), "normal"))
+    """Float + cash sales - cash refunds - money removed = expected; then what was counted."""
+    lines = _heading("CASH DRAWER")
+    lines.append(_money("Opening float:", c["float"], currency, w))
+    lines.append(_money("Cash sales:", c["cash_sales"], currency, w))
     if c["cash_refunds"]:
-        lines.append((_right("Cash refunds:", _signed(-c["cash_refunds"], currency), w), "normal"))
+        lines.append(_money("Cash refunds:", -c["cash_refunds"], currency, w))
     if c.get("paid_outs"):
-        lines.append((_right("Paid out:", _signed(-c["paid_outs"], currency), w), "normal"))
+        lines.append(_money("Paid out:", -c["paid_outs"], currency, w))
     if c.get("safe_drops"):
-        lines.append((_right("Safe drops:", _signed(-c["safe_drops"], currency), w), "normal"))
-    lines.append((_div(w, "-"), "div"))
-    lines.append((_right("Expected cash:" if not c["is_open"] else "Expected so far:",
-                         _cur(c["expected"], currency), w), "total"))
+        lines.append(_money("Safe drops:", -c["safe_drops"], currency, w))
+    lines.append(_money("Expected cash:" if not c["is_open"] else "Expected so far:",
+                        c["expected"], currency, w, "total"))
     if c.get("cashier_count") is not None:
-        lines.append((_right("Cashier's count:", _cur(c["cashier_count"], currency), w), "normal"))
+        lines.append(_money("Cashier's count:", c["cashier_count"], currency, w))
     if c["counted"] is None:
         if c.get("count_on", True):
             lines.append((_right("Counted cash:", "PENDING" if c["pending"] else "-", w), "normal"))
     else:
         v = c["variance"]
-        lines.append((_right("Counted cash:", _cur(c["counted"], currency), w), "normal"))
-        verdict = "BALANCED" if v == 0 else (f"{_signed(v, currency)} OVER" if v > 0
-                                              else f"{_signed(v, currency)} SHORT")
-        lines.append((_right("Variance:", verdict, w), "total"))
+        lines.append(_money("Counted cash:", c["counted"], currency, w))
+        verdict = "BALANCED:" if v == 0 else ("OVER:" if v > 0 else "SHORT:")
+        lines.append(_money(verdict, v, currency, w, "total"))
         if c.get("counted_by"):
             lines += _right_rows("Counted by:", c["counted_by"], w)
-    if c.get("no_sale_opens"):
-        lines.append((_right("No-sale drawer opens:", str(c["no_sale_opens"]), w), "normal"))
     lines.append((_div(w), "div"))
     return lines
+
+
+def _payments_section(m: dict, currency: str, w: int) -> list[Line]:
+    """Money taken by how it was paid, less the refunds this shift paid = the sales total."""
+    lines = _heading("PAYMENTS")
+    lines.append(_money("Cash:", m["cash"], currency, w))
+    lines.append(_money("Card:", m["card"], currency, w))
+    if m["refunds"]:
+        lines.append(_money("Refunds paid:", -m["refunds"], currency, w))
+    lines.append(_money("Total:", m["cash"] + m["card"] - m["refunds"], currency, w, "total"))
+    lines.append((_div(w), "div"))
+    return lines
+
+
+def _sales_section(totals: dict, money: dict | None, currency: str, w: int) -> list[Line]:
+    """Gross (before GCT) - discounts - returns = net; net + GCT = TOTAL. Worked backwards
+    from the total, in cents, so the printed lines always add up."""
+    total_sales = totals.get("total_sales", 0) or 0
+    total_gct   = totals.get("total_gct", 0) or 0
+    discounts   = round(totals.get("total_discount", 0) or 0, 2)
+    refunds     = money["refunds"] if money else 0.0
+    gct         = round(money["gct_net"] if money else total_gct, 2)
+    total       = round(total_sales - refunds, 2)
+    net         = round(total - gct, 2)
+    returns     = round(refunds - (total_gct - gct), 2)         # refunds without their GCT
+    gross       = round(net + discounts + returns, 2)
+    rate        = (money or {}).get("gct_rate")
+
+    lines = _heading("SALES")
+    lines += _right_rows("Gross sales (before GCT):", _cur(gross, currency), w)
+    if discounts:
+        lines.append(_money("Discounts:", -discounts, currency, w))
+    if returns:
+        lines += _right_rows("Returns (before GCT):", _signed(-returns, currency), w)
+    lines.append(_money("Net sales:", net, currency, w))
+    lines.append(_money(f"GCT ({rate * 100:g}%):" if rate else "GCT:", gct, currency, w))
+    lines.append(_money("TOTAL:", total, currency, w, "total"))
+    lines.append((_div(w), "div"))
+    return lines
+
+
+def _shift_rows(session: dict, w: int) -> list[Line]:
+    """One 'Shift:' line when it opened and closed on the same day, else Opened / Closed."""
+    opened, closed = session["opened_at"], session.get("closed_at")
+    try:
+        a, z = datetime.fromisoformat(str(opened)), datetime.fromisoformat(str(closed))
+        if a.date() == z.date():
+            return _right_rows("Shift:", f"{a:%d/%m %I:%M %p}-{z:%I:%M %p}", w)
+    except (TypeError, ValueError):
+        pass
+    rows = _right_rows("Opened:", _ts(opened), w)
+    if closed:
+        rows += _right_rows("Closed:", _ts(closed), w)
+    return rows
 
 
 def format_session_lines(session: dict, totals: dict, cashier_name: str,
@@ -573,104 +630,61 @@ def format_session_lines(session: dict, totals: dict, cashier_name: str,
                          refunds: list = None,
                          paid_outs: list = None) -> list[Line]:
     """
-    cash        — core.cash_drawer.session_cash_summary(); adds a CASH DRAWER section to the
-                  full and summary reports (None = the session recorded no float).
-    report_type — 'x' (interim totals for a session that is still open: summary content,
-                  clearly titled so it isn't mistaken for the closing Z-report),
-                  'full' (line items + product totals + group totals),
-                  'products' (product totals only — a focused report,
-                  no per-receipt line items or group breakdown), or
-                  'summary' (totals only, no product-level detail).
+    cash        — core.cash_drawer.session_cash_summary(); adds a CASH DRAWER section
+                  (None = the session recorded no float).
+    money       — core.db_checkout.session_money().
+    report_type — 'summary' (header, payments, drawer, counts, sales),
+                  'full' (the same, with refunds, cash removed, voids, line items, groups and
+                  products before the sales),
+                  'products' (header, products, sales), or
+                  'x' (the summary for a session that is still open).
+    Every report ends on the same SALES block, so their totals can't disagree.
     """
     w = width if width is not None else get_width()
     lines = _header(biz, w)
     blind = bool(cash and cash.get("blind"))      # the cashier has not counted yet
+    full, products_only = report_type == "full", report_type == "products"
 
     titles = {"full": "FULL Z-REPORT", "products": "PRODUCT SUMMARY REPORT",
               "x": "X-REPORT (SESSION STILL OPEN)"}
-    title = titles.get(report_type, "SESSION SUMMARY")
-    lines.append((_center(title, w), "title"))
+    lines.append((_center(titles.get(report_type, "SHIFT SUMMARY"), w), "title"))
     lines.append((_div(w), "div"))
     from core.db_users import session_label
     lines.append((_right("Session #:", session_label(session), w), "normal"))
-    lines += _right_rows("Cashier:",   cashier_name, w)
-    lines.append((_right("Opened:",    _ts(session["opened_at"]), w), "normal"))
-    if session.get("closed_at"):
-        lines.append((_right("Closed:", _ts(session["closed_at"]), w), "normal"))
+    lines += _right_rows("Cashier:", cashier_name, w)
     if opened_by:
-        lines += _right_rows("Opened By:", opened_by, w)
+        lines += _right_rows("Opened by:", opened_by, w)
     if closed_by:
-        lines += _right_rows("Closed By:", closed_by, w)
-    lines.append((_right("Status:", session["status"].capitalize(), w), "normal"))
+        lines += _right_rows("Closed by:", closed_by, w)
+    lines += _shift_rows(session, w)
+    first, last = (money or {}).get("first_receipt"), (money or {}).get("last_receipt")
+    if first:
+        lines += _right_rows("Receipts:", first if first == last else f"{first} to {last}", w)
     lines.append((_div(w), "div"))
 
-    # ── Transaction counts ─────────────────────────────────────────────
-    lines.append((_center("TRANSACTIONS", w), "title"))
-    lines.append((_div(w, "-"), "div"))
-    txn   = totals.get("transaction_count", 0)
-    void  = totals.get("voided_count", 0)
-    ref   = totals.get("refunded_count", 0)
-    compl = txn - void - ref
-    lines.append((_right("Completed:", str(compl), w), "normal"))
-    lines.append((_right("Voided:",    str(void), w), "normal"))
-    lines.append((_right("Refunded:",  str(ref), w), "normal"))
-    lines.append((_right("Total:",     str(txn), w), "normal"))
-    lines.append((_div(w), "div"))
+    if not products_only:
+        if money and not blind:
+            lines += _payments_section(money, currency, w)
+        if cash:
+            if blind:
+                lines += _heading("CASH DRAWER")
+                lines += [(p, "normal") for p in _wrap("Cash figures are shown after the cashier counts.", w)]
+                lines.append((_div(w), "div"))
+            else:
+                lines += _cash_drawer_section(cash, currency, w)
 
-    # ── Products-only report: skip straight to the product summary,
-    # no per-receipt line items or group breakdown ─────────────────────
-    if report_type == "products" and all_receipts:
-        product_totals = _compute_product_totals(all_receipts)
-        lines += _product_summary_section(product_totals, currency, w)
-
-    # ── Full report: line items per receipt ────────────────────────────
-    if report_type == "full" and all_receipts:
-        lines.append((_center("LINE ITEMS", w), "title"))
-        lines.append((_div(w, "-"), "div"))
-        for receipt in all_receipts:
-            if receipt.get("status") == "voided":
-                continue
-            lines.append((f"  {receipt['receipt_number']}  {_ts(receipt['created_at'])}", "normal"))
-            for item in receipt.get("items", []):
-                total = _cur(item["line_total"], currency)
-                lines += [(row, "normal") for row in _item_rows(item["product_name"], item["quantity"], total, w, item.get("unit"))]
-            lines.append((_right("  Receipt Total:", _cur(receipt["total"], currency), w), "normal"))
-            lines.append(("", "normal"))
-        lines.append((_div(w), "div"))
-
-    # ── Sales totals ───────────────────────────────────────────────────
-    lines.append((_center("SALES TOTALS", w), "title"))
-    lines.append((_div(w, "-"), "div"))
-    sales    = totals.get("total_sales", 0) or 0
-    gct      = totals.get("total_gct", 0) or 0
-    discount = totals.get("total_discount", 0) or 0
-    paid_back = 0.0
-    if money:
-        sales, gct, paid_back = money["gross"], money["gct_net"], money["refunds"]
-    net = sales - paid_back
-    lines += _right_rows("Subtotal (ex-GCT):", _cur(net - gct, currency), w)
-    lines.append((_right("GCT Collected:",     _cur(gct, currency), w), "normal"))
-    if discount > 0:
-        lines.append((_right("Discounts Given:", f"-{_cur(discount, currency)}", w), "normal"))
-    lines.append((_div(w, "-"), "div"))
-    lines.append((_right("GROSS SALES:", _cur(sales, currency), w), "total"))
-    if money:
-        lines.append((_right("Refunds:", _signed(-paid_back, currency), w), "normal"))
-        lines.append((_right("NET SALES:", _signed(net, currency), w), "total"))
-        if money.get("exchanges"):
+        lines.append((_right("Transactions:", str(totals.get("transaction_count", 0)), w), "normal"))
+        lines.append((_right("Voids:", str(totals.get("voided_count", 0)), w), "normal"))
+        if (money or {}).get("exchanges"):
             lines.append((_right("Exchanges:", str(money["exchanges"]), w), "normal"))
-    lines.append((_div(w), "div"))
-
-    money_slip = money and report_type != "products"
-    if money_slip and not blind:
-        lines.append((_center("PAYMENTS", w), "title"))
-        lines.append((_div(w, "-"), "div"))
-        lines.append((_right("Cash sales:", _cur(money["cash"], currency), w), "normal"))
-        lines.append((_right("Card sales:", _cur(money["card"], currency), w), "normal"))
+        opens = (money or {}).get("no_sale_opens") or (cash or {}).get("no_sale_opens")
+        if opens:
+            lines.append((_right("No-sale opens:", str(opens), w), "normal"))
         lines.append((_div(w), "div"))
-    if money_slip and refunds:
-        lines.append((_center("REFUNDS PAID", w), "title"))
-        lines.append((_div(w, "-"), "div"))
+
+    # ── Detail: refunds and money removed, then voids ──────────────────
+    if full and money and refunds:
+        lines += _heading("REFUNDS PAID")
         for r in refunds:
             lines += _right_rows(f"  {r['receipt_number']}", _cur(r["amount"], currency), w)
             detail = [f"Reason: {r['reason'][:30]}"] if r.get("reason") else []
@@ -679,49 +693,17 @@ def format_session_lines(session: dict, totals: dict, cashier_name: str,
             for d in detail:
                 lines += [(f"    {p.lstrip()}", "normal") for p in _wrap(d, max(10, w - 4))]
         lines.append((_div(w), "div"))
-    if money_slip and paid_outs:
-        lines.append((_center("CASH REMOVED", w), "title"))
-        lines.append((_div(w, "-"), "div"))
+    # without a float there is no drawer block to show the totals, so every report lists them
+    if paid_outs and not products_only and (full or not cash):
+        lines += _heading("CASH REMOVED")
         for p in paid_outs:
             what = "Safe drop" if p["kind"] == "safe_drop" else "Paid out"
             lines += _right_rows(f"  {what}", _cur(p["amount"], currency), w)
             who = f" ({p['recorded_by_name']})" if p.get("recorded_by_name") else ""
             lines += [(f"    {x.lstrip()}", "normal") for x in _wrap(f"{p['reason']}{who}", max(10, w - 4))]
         lines.append((_div(w), "div"))
-
-    # ── Cash drawer (when the session recorded a float) ─────────────────
-    if cash and report_type != "products":
-        if blind:
-            lines.append((_center("CASH DRAWER", w), "title"))
-            lines.append((_div(w, "-"), "div"))
-            lines += [(p, "normal") for p in _wrap("Cash figures are shown after the cashier counts.", w)]
-            lines.append((_div(w), "div"))
-        else:
-            lines += _cash_drawer_section(cash, currency, w)
-
-    # ── Product group totals (full report only) ─────────────────────────
-    if report_type == "full" and group_totals:
-        lines.append((_center("SALES BY GROUP", w), "title"))
-        lines.append((_div(w, "-"), "div"))
-        for g in group_totals:
-            label = f"{g['group_name']} ({g['item_count']} items)"
-            lines += _right_rows(label, _cur(g["total_sales"], currency), w)
-        lines.append((_div(w), "div"))
-
-    # ── Product summary — embedded in the Full report, alongside
-    # SALES BY GROUP (which aggregates at category level) and LINE
-    # ITEMS above (which is per-receipt). One line per unique product
-    # sold in the whole session, with total qty and total $, regardless
-    # of how many separate receipts it appeared on. The three views
-    # answer different questions and none replaces the others.
-    if report_type == "full" and all_receipts:
-        product_totals = _compute_product_totals(all_receipts)
-        lines += _product_summary_section(product_totals, currency, w)
-
-    # ── Voided transactions ────────────────────────────────────────────
-    if voided_receipts:
-        lines.append((_center("VOIDED TRANSACTIONS", w), "title"))
-        lines.append((_div(w, "-"), "div"))
+    if full and voided_receipts:
+        lines += _heading("VOIDED TRANSACTIONS")
         for v in voided_receipts:
             label = f"  {v['receipt_number']}  {_ts(v['created_at'])}"
             amount = _cur(v["total"], currency)
@@ -740,11 +722,32 @@ def format_session_lines(session: dict, totals: dict, cashier_name: str,
         lines.append((_right("Total voided:", _cur(sum(v["total"] for v in voided_receipts), currency), w),
                       "normal"))
         lines.append((_div(w), "div"))
-    elif void > 0:
-        lines.append((_center(f"({void} voided transaction{'s' if void != 1 else ''} — no details)", w), "normal"))
-        lines.append((_div(w), "div"))
 
-    if money and report_type != "products":
+    # ── Detail: what was sold ──────────────────────────────────────────
+    if full and all_receipts:
+        lines += _heading("LINE ITEMS")
+        for receipt in all_receipts:
+            if receipt.get("status") == "voided":
+                continue
+            lines.append((f"  {receipt['receipt_number']}  {_ts(receipt['created_at'])}"[:w], "normal"))
+            for item in receipt.get("items", []):
+                total = _cur(item["line_total"], currency)
+                lines += [(row, "normal") for row in _item_rows(item["product_name"], item["quantity"], total, w, item.get("unit"))]
+            lines.append((_right("  Receipt Total:", _cur(receipt["total"], currency), w), "normal"))
+            lines.append(("", "normal"))
+        lines.append((_div(w), "div"))
+    if full and group_totals:
+        lines += _heading("SALES BY GROUP")
+        for g in group_totals:
+            label = f"{g['group_name']} ({g['item_count']} items)"
+            lines += _right_rows(label, _cur(g["total_sales"], currency), w)
+        lines.append((_div(w), "div"))
+    if (full or products_only) and all_receipts:
+        lines += _product_summary_section(_compute_product_totals(all_receipts), currency, w)
+
+    lines += _sales_section(totals, money, currency, w)
+
+    if money and not products_only:
         for role in ("Cashier", "Supervisor"):
             lines.append(("", "normal"))
             lines.append((f"{role}: ".ljust(w, "_")[:w], "normal"))

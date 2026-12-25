@@ -89,7 +89,8 @@ def sample_money(receipts: list[dict]) -> dict:
     card = sum(r["total"] for r in receipts if r["payment_method"] == "card")
     return {"gross": gross, "refunds": 500.0, "net": gross - 500.0,
             "gct_net": sum(r["gct_amount"] for r in receipts), "discounts": 0.0,
-            "cash": gross - card, "card": card, "exchanges": 0}
+            "cash": gross - card, "card": card, "exchanges": 0, "gct_rate": gct_rate(),
+            "no_sale_opens": 1, "first_receipt": "01-0001", "last_receipt": "01-0004"}
 
 
 def sample_group_totals(receipts: list[dict]) -> list[dict]:
