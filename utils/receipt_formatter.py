@@ -172,32 +172,46 @@ def _item_cells(item: dict, currency: str) -> tuple[str, str, str, str]:
             _cur(item.get("gct_amount", 0), currency), _cur(item["line_total"], currency))
 
 
-def _values_fit(cells: list, widths: tuple) -> bool:
-    """True when every qty/price/GCT/total value (and its column header) fits its column
-    with at least one space in front of it. Python's width formatting never truncates, so a
-    value that doesn't fit silently pushes the row past the paper and glues the columns
-    together - e.g. a J$2,000.00 price on 57 mm paper."""
-    for col, (head, width) in enumerate(zip(("Qty", "Price", "GCT", "Total"), widths)):
-        longest = max([len(head)] + [len(c[col]) for c in cells])
-        if longest + 1 > width:
-            return False
-    return True
+def _table_widths(cells: list, width: int) -> tuple | None:
+    """Column widths for the Qty / Price / GCT / Total table, or None if it can't fit the paper.
+
+    The usual fixed columns are kept when every value fits them with a space in front. A longer
+    value (a weight such as 4.765lb, a large amount) widens its own column, taking the room
+    from the others. Python's width formatting never truncates, so a value without enough
+    room would push the row past the paper and glue the columns together."""
+    usual = _item_value_cols(width)
+    need  = [max([len(head)] + [len(c[col]) for c in cells]) + 1
+             for col, head in enumerate(("Qty", "Price", "GCT", "Total"))]
+    if all(n <= u for n, u in zip(need, usual)):
+        return usual
+    spare = width - sum(need)
+    if spare < 0:
+        return None
+    qty_w = max(need[0], min(usual[0], need[0] + spare))
+    spare = width - sum(need) - (qty_w - need[0])
+    share = spare // 3
+    return qty_w, need[1] + share, need[2] + share, need[3] + spare - 2 * share
 
 
 def _items_section(items: list, currency: str, w: int) -> list[Line]:
     """The item block of a sale receipt: a column header, then each item's name and values.
 
-    Normally a table (Qty / Price / GCT / Total). If any value of this receipt is too wide
-    for its column, THIS receipt uses a stacked layout instead - '<qty> x <price>' with the
-    total on the same line (GCT on its own line when there is any) - which fits any paper.
-    Receipts whose values all fit keep the table, exactly as before."""
-    qty_w, price_w, gct_w, total_w = _item_value_cols(w)
+    Normally a table (Qty / Price / GCT / Total), its columns sized to the values. Only if
+    the paper is too narrow for that does THIS receipt use a stacked layout instead -
+    '<qty> x <price>' with the total on the same line (GCT on its own line when there is any)."""
     cells = [_item_cells(i, currency) for i in items]
-    table = _values_fit(cells, (qty_w, price_w, gct_w, total_w))
+    widths = _table_widths(cells, w)
+    table = widths is not None
+    qty_w, price_w, gct_w, total_w = widths or _item_value_cols(w)
 
     lines: list[Line] = []
+    # a widened Qty column grows to the right, so "Qty" and short quantities stay where they were
+    usual_qty_w = _item_value_cols(w)[0]
+    def qty_cell(text: str) -> str:
+        return text.rjust(usual_qty_w).ljust(qty_w)
+
     if table:
-        lines.append((f"{'Qty':>{qty_w}}{'Price':>{price_w}}{'GCT':>{gct_w}}{'Total':>{total_w}}", "normal"))
+        lines.append((f"{qty_cell('Qty')}{'Price':>{price_w}}{'GCT':>{gct_w}}{'Total':>{total_w}}", "normal"))
     else:
         lines.append((_right("  Qty x Price", "Total", w), "normal"))
     lines.append((_div(w), "div"))
@@ -206,7 +220,7 @@ def _items_section(items: list, currency: str, w: int) -> list[Line]:
         for l in _wrap(item["product_name"], w, indent=2):
             lines.append((l, "normal"))
         if table:
-            lines.append((f"{qty:>{qty_w}}{price:>{price_w}}{gct:>{gct_w}}{total:>{total_w}}", "normal"))
+            lines.append((f"{qty_cell(qty)}{price:>{price_w}}{gct:>{gct_w}}{total:>{total_w}}", "normal"))
         else:
             left = f"  {qty} x {price}"
             if len(left) + 1 + len(total) <= w:
