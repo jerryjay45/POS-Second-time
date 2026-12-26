@@ -1072,7 +1072,7 @@ class SupervisorWindow(BaseWindow):
         mode_lbl.setStyleSheet(f"color:{LABEL_TEXT};font-size:12px;border:none;")
         mode_row.addWidget(mode_lbl)
         self.vr_refund_mode = QComboBox()
-        self.vr_refund_mode.addItems(["Full Void / Refund", "Partial Refund"])
+        self.vr_refund_mode.addItems(["Choose items", "Full refund"])
         self.vr_refund_mode.setFixedHeight(30); self.vr_refund_mode.setStyleSheet(self._combo_style())
         self.vr_refund_mode.currentIndexChanged.connect(self._vr_on_mode_changed)
         mode_row.addWidget(self.vr_refund_mode, stretch=1)
@@ -1198,7 +1198,10 @@ class SupervisorWindow(BaseWindow):
         u = get_user_by_id(receipt["user_id"]); cname = u["full_name"] if u else "—"
         self.vr_receipt_title.setText(f"Receipt {receipt['receipt_number']}")
         self.vr_receipt_meta.setText(f"Cashier: {cname}\nDate: {str(receipt['created_at'])[:16]}\nStatus: {receipt['status'].capitalize()}")
-        is_partial = self.vr_refund_mode.currentIndex()==1
+        self.vr_refund_mode.blockSignals(True)
+        self.vr_refund_mode.setCurrentIndex(0)
+        self.vr_refund_mode.blockSignals(False)
+        is_partial = True
         self.vr_items_table.setRowCount(len(self._vr_items_data))
         R = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
         from core.db_checkout import get_remaining_refundable_qty
@@ -1210,7 +1213,7 @@ class SupervisorWindow(BaseWindow):
             self.vr_items_table.setItem(r, 1, sold)
 
             # a sold quantity can be a decimal (3.5 kg), so a refund quantity can be too
-            qty_spin = QtySpinBox(minimum=0, maximum=remaining, value=remaining)   # default: everything left
+            qty_spin = QtySpinBox(minimum=0, maximum=remaining, value=0)   # nothing picked until asked for
             qty_spin.setEnabled(is_partial and remaining > 0)
             # Explicit fixed height, comfortably inside the 38px row height
             # set above. Left unset, a QSpinBox's natural sizeHint (which
@@ -1231,18 +1234,18 @@ class SupervisorWindow(BaseWindow):
         self.vr_totals.setText(f"Subtotal: {format_currency(receipt['subtotal'])}  |  GCT: {format_currency(receipt['gct_amount'])}  |  <b>Total: {format_currency(receipt['total'])}</b>")
         self.vr_totals.setTextFormat(Qt.TextFormat.RichText)
         self.vr_status_banner.setVisible(False); self.vr_reason.clear(); self._vr_update_buttons()
+        self._vr_update_selected_amount()
 
     def _vr_on_mode_changed(self):
-        is_partial = self.vr_refund_mode.currentIndex()==1
+        is_partial = self.vr_refund_mode.currentIndex()==0
         from core.db_checkout import get_remaining_refundable_qty
         for r, it in enumerate(self._vr_items_data):
             spin = self.vr_items_table.cellWidget(r, 2)
             if not spin: continue
             remaining = get_remaining_refundable_qty(it["id"])
             spin.setEnabled(is_partial and remaining > 0)
-            if not is_partial:
-                # Full refund — always request everything remaining on every line
-                spin.setValue(remaining)
+            # Full refund asks for everything left; going back to choosing starts from nothing
+            spin.setValue(0 if is_partial else remaining)
         self._vr_update_selected_amount()
 
     def _vr_update_selected_amount(self):
@@ -1304,7 +1307,7 @@ class SupervisorWindow(BaseWindow):
     def _vr_do_refund(self):
         reason = self.vr_reason.text().strip()
         if not reason: QMessageBox.warning(self, "Reason Required", "Please enter a reason."); return
-        is_partial = self.vr_refund_mode.currentIndex()==1
+        is_partial = self.vr_refund_mode.currentIndex()==0
         items = []
         amount = 0.0
         for r, it in enumerate(self._vr_items_data):
