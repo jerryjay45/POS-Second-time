@@ -29,7 +29,7 @@ from core.db_products import (
 )
 from core.db_users    import get_users, get_sessions, open_session, close_session, get_user_by_id, has_open_session, get_session_by_id
 from core.db_checkout import (
-    get_receipts, get_receipt_by_id, void_receipt, refund_receipt,
+    get_receipts, get_receipt_by_id, void_receipt, refund_receipt, refund_line_amount,
     session_totals, count_receipts,
 )
 from core.db_config   import get_quick_keys, save_quick_keys, gct_rate
@@ -1253,8 +1253,7 @@ class SupervisorWindow(BaseWindow):
         for r, it in enumerate(self._vr_items_data):
             spin = self.vr_items_table.cellWidget(r, 2)
             qty = clean_qty(spin.value()) if spin else 0
-            # Same proportional formula the backend uses (db_checkout._validate_and_price_items)
-            line_amount = round((it["line_total"] / it["quantity"]) * qty, 2) if qty else 0.0
+            line_amount = refund_line_amount(it["id"], qty) if qty else 0.0
             total += line_amount
             cell = self.vr_items_table.item(r, 4)
             if cell:
@@ -1313,7 +1312,7 @@ class SupervisorWindow(BaseWindow):
             qty = clean_qty(spin.value()) if spin else 0
             if qty > 0:
                 items.append({"receipt_item_id": it["id"], "quantity": qty})
-                amount += round((it["line_total"] / it["quantity"]) * qty, 2)
+                amount += refund_line_amount(it["id"], qty)
         if not items: QMessageBox.warning(self, "No Items", "Select at least one item with a refund quantity."); return
         mode = "Partial" if is_partial else "Full"
         reply = QMessageBox.question(self, f"Confirm {mode} Refund", f"{mode} refund — {format_currency(amount)}\nReason: {reason}\n\nThis cannot be undone.",

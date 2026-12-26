@@ -335,6 +335,28 @@ def get_refunded_quantity(con, receipt_item_id: int) -> int | float:
     return clean_qty(row["q"])
 
 
+def _line_amount(con, ri, qty) -> float:
+    """What refunding `qty` of a receipt line pays back. The last of a line pays
+    whatever is left, so rounded parts add up to exactly what was paid
+    ($100 for 3 is 33.33 + 33.33 + 33.34)."""
+    paid = con.execute(
+        "SELECT COALESCE(SUM(line_amount), 0) AS a FROM refund_items WHERE receipt_item_id = ?",
+        (ri["id"],)
+    ).fetchone()["a"]
+    unpaid = round(max(0, ri["line_total"] - paid), 2)
+    remaining = clean_qty(ri["quantity"] - get_refunded_quantity(con, ri["id"]))
+    if clean_qty(qty) >= remaining:
+        return unpaid
+    return min(round((ri["line_total"] / ri["quantity"]) * qty, 2), unpaid)
+
+
+def refund_line_amount(receipt_item_id: int, qty) -> float:
+    """The same figure for the screen, before anything is recorded."""
+    with _conn() as con:
+        ri = con.execute("SELECT * FROM receipt_items WHERE id = ?", (receipt_item_id,)).fetchone()
+        return _line_amount(con, ri, clean_qty(qty)) if ri and clean_qty(qty) > 0 else 0.0
+
+
 def _validate_and_price_items(con, requested: list[dict]) -> list[dict]:
     """Validate each {receipt_item_id, quantity, ...} request against what's
     actually left to refund on that line, and attach a computed line_amount
@@ -364,7 +386,7 @@ def _validate_and_price_items(con, requested: list[dict]) -> list[dict]:
                 f"{fmt_qty(remaining)} of {fmt_qty(ri['quantity'])} remain unrefunded."
             )
 
-        line_amount = round((ri["line_total"] / ri["quantity"]) * qty, 2)
+        line_amount = _line_amount(con, ri, qty)
         priced.append({
             "receipt_item_id": ri["id"],
             "quantity": qty,
