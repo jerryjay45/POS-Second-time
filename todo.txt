@@ -1,1 +1,2 @@
 - add a way to update existing installs
+- accountant export (.xlsx, pick a month): shop totals and GCT, daily totals, by cashier/shift (optional), receipt list, paid-outs and drawer shortages, PDF summary. Wait until a shop asks for it
