@@ -548,7 +548,7 @@ def get_refund_items(refund_id: int) -> list[dict]:
     with _conn() as con:
         return [dict(r) for r in con.execute(
             """SELECT rfi.*, ri.product_name, ri.barcode, ri.unit_price AS original_unit_price,
-                      ri.quantity AS original_quantity
+                      ri.quantity AS original_quantity, ri.unit
                FROM refund_items rfi
                JOIN receipt_items ri ON ri.id = rfi.receipt_item_id
                WHERE rfi.refund_id = ? ORDER BY rfi.id""",

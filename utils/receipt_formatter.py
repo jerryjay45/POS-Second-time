@@ -432,7 +432,8 @@ def format_refund_lines(receipt: dict, biz: dict,
                         refunded_by: str = "",
                         reason: str = "",
                         currency: str = "$",
-                        width: int | None = None) -> list[Line]:
+                        width: int | None = None,
+                        items: list[dict] | None = None) -> list[Line]:
     w = width if width is not None else get_width()
     lines = _header(biz, w)
 
@@ -451,6 +452,17 @@ def format_refund_lines(receipt: dict, biz: dict,
         for l in _wrap(reason, w, indent=2):
             lines.append((l, "normal"))
         lines.append(("", "normal"))
+
+    # what came back: the amounts add up to the refund amount below
+    if items:
+        lines.append(("Refunded Items:", "normal"))
+        for it in items:
+            for l in _wrap(it["product_name"], w):
+                lines.append((l, "normal"))
+            qty = f"  Qty {fmt_qty(it['quantity'])}{' ' + it['unit'] if it.get('unit') else ''}"
+            amount = _cur(it["line_amount"], currency)
+            lines.append((qty + " " * max(1, w - len(qty) - len(amount)) + amount, "normal"))
+        lines.append((_div(w, "-"), "div"))
 
     lines.append((_right("Original Total:", _cur(receipt["total"], currency), w), "normal"))
     lines.append((_div(w, "-"), "div"))

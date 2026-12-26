@@ -516,7 +516,11 @@ def print_refund(receipt: dict, refund: dict,
         reason      = refund.get("reason", "") if refund else ""
         amount      = refund.get("amount", receipt.get("total", 0))
         refund_type = refund.get("refund_type", "full") if refund else "full"
-        lines = _finalize(format_refund_lines(receipt, biz, refund_amount=amount,
+        items = []
+        if refund and refund.get("id"):
+            from core.db_checkout import get_refund_items
+            items = get_refund_items(refund["id"])
+        lines = _finalize(format_refund_lines(receipt, biz, items=items, refund_amount=amount,
                                               refund_type=refund_type, refunded_by=refunded_by,
                                               reason=reason, currency=currency))
         text  = "\n".join(t for t, _k in lines)
