@@ -260,47 +260,81 @@ def get_receipt_by_number(receipt_number: str) -> dict | None:
         return get_receipt_by_id(row["id"]) if row else None
 
 
+_GIVEN_BACK = ("EXISTS (SELECT 1 FROM refunds rf WHERE rf.receipt_id = receipts.id "
+               "AND rf.refund_type IN ('partial','full'))")
+
+
+def _receipt_filter(user_id=None, session_id=None, status=None, search="",
+                    date_from="", date_to="", cashier_ids=(), refunds_apart=False):
+    """The WHERE clause shared by the list and its count.
+
+    refunds_apart: a part-refunded sale (still 'completed' in the table) counts as
+    "refunded" and not as "completed". `cashier_ids` also match the search.
+    """
+    q, params = " WHERE 1=1", []
+    if user_id    is not None: q += " AND user_id = ?";    params.append(user_id)
+    if session_id is not None: q += " AND session_id = ?"; params.append(session_id)
+    if refunds_apart and status == "refunded":
+        q += f" AND (status = 'refunded' OR (status = 'completed' AND {_GIVEN_BACK}))"
+    elif refunds_apart and status == "completed":
+        q += f" AND status = 'completed' AND NOT {_GIVEN_BACK}"
+    elif status:
+        q += " AND status = ?"; params.append(status)
+    if search:
+        ids = [int(i) for i in cashier_ids]
+        by_cashier = f" OR user_id IN ({','.join('?' * len(ids))})" if ids else ""
+        q += f" AND (receipt_number LIKE ?{by_cashier})"
+        params += [f"%{search}%", *ids]
+    # Plain range comparisons on created_at (not date(created_at)) so the
+    # idx_receipts_date index can be used instead of scanning every receipt.
+    if date_from: q += " AND created_at >= ?";               params.append(date_from)
+    if date_to:   q += " AND created_at < date(?, '+1 day')"; params.append(date_to)
+    return q, params
+
+
 def count_receipts(
     user_id: int = None, session_id: int = None,
     status: str = None, search: str = "",
     date_from: str = "", date_to: str = "",
+    cashier_ids=(), refunds_apart: bool = False,
 ) -> int:
-    q = "SELECT COUNT(*) FROM receipts WHERE 1=1"
-    params: list = []
-    if user_id    is not None: q += " AND user_id = ?";       params.append(user_id)
-    if session_id is not None: q += " AND session_id = ?";    params.append(session_id)
-    if status:                 q += " AND status = ?";        params.append(status)
-    if search:
-        q += " AND receipt_number LIKE ?";                    params.append(f"%{search}%")
-    # Plain range comparisons on created_at (not date(created_at)) so the
-    # idx_receipts_date index can be used instead of scanning every receipt.
-    if date_from: q += " AND created_at >= ?";                params.append(date_from)
-    if date_to:   q += " AND created_at < date(?, '+1 day')";  params.append(date_to)
+    where, params = _receipt_filter(user_id, session_id, status, search, date_from,
+                                    date_to, cashier_ids, refunds_apart)
     with _conn() as con:
-        return con.execute(q, params).fetchone()[0]
+        return con.execute("SELECT COUNT(*) FROM receipts" + where, params).fetchone()[0]
 
 
 def get_receipts(
     user_id: int = None, session_id: int = None, status: str = None,
     search: str = "", date_from: str = "", date_to: str = "",
     limit: int = 200, offset: int = 0,
+    cashier_ids=(), refunds_apart: bool = False,
 ) -> list[dict]:
-    q = "SELECT * FROM receipts WHERE 1=1"
-    params: list = []
-    if user_id    is not None: q += " AND user_id = ?";           params.append(user_id)
-    if session_id is not None: q += " AND session_id = ?";        params.append(session_id)
-    if status:                 q += " AND status = ?";            params.append(status)
-    if search:
-        q += " AND receipt_number LIKE ?"
-        params.append(f"%{search}%")
-    # Plain range comparisons on created_at (not date(created_at)) so the
-    # idx_receipts_date index can be used instead of scanning every receipt.
-    if date_from: q += " AND created_at >= ?";                params.append(date_from)
-    if date_to:   q += " AND created_at < date(?, '+1 day')";  params.append(date_to)
-    q += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
-    params += [limit, offset]
+    where, params = _receipt_filter(user_id, session_id, status, search, date_from,
+                                    date_to, cashier_ids, refunds_apart)
+    q = "SELECT * FROM receipts" + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
     with _conn() as con:
-        return [dict(r) for r in con.execute(q, params)]
+        return [dict(r) for r in con.execute(q, [*params, limit, offset])]
+
+
+def part_refunded_ids(receipt_ids: list[int]) -> set[int]:
+    """Which of these sales have had something given back."""
+    if not receipt_ids:
+        return set()
+    marks = ",".join("?" * len(receipt_ids))
+    with _conn() as con:
+        return {r[0] for r in con.execute(
+            f"SELECT receipt_id FROM refunds WHERE refund_type IN ('partial','full') "
+            f"AND receipt_id IN ({marks})", receipt_ids)}
+
+
+def days_with_sales(month: str) -> set[str]:
+    """The dates ('YYYY-MM-DD') in the month 'YYYY-MM' that have a receipt."""
+    with _conn() as con:
+        return {r[0] for r in con.execute(
+            "SELECT DISTINCT substr(created_at, 1, 10) FROM receipts "
+            "WHERE created_at >= ? AND created_at < date(?, '+1 month')",
+            (month + "-01", month + "-01"))}
 
 
 def get_session_receipts(session_id: int) -> list[dict]:

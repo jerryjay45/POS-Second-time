@@ -12,6 +12,8 @@ from PyQt6.QtWidgets import (
     QHeaderView, QLineEdit, QComboBox, QCheckBox, QAbstractItemView,
     QMessageBox, QInputDialog, QSplitter, QSpinBox, QDialog, QRadioButton,
 )
+from PyQt6.QtWidgets import QButtonGroup
+from ui.shared.date_filter import DateFilterButton
 from PyQt6.QtCore  import Qt, QTimer, QDateTime, pyqtSignal
 from PyQt6.QtGui   import QColor
 
@@ -30,7 +32,7 @@ from core.db_products import (
 from core.db_users    import get_users, get_sessions, open_session, close_session, get_user_by_id, has_open_session, get_session_by_id
 from core.db_checkout import (
     get_receipts, get_receipt_by_id, void_receipt, refund_receipt, refund_line_amount,
-    session_totals, count_receipts,
+    session_totals, count_receipts, days_with_sales, part_refunded_ids,
 )
 from core.db_config   import get_quick_keys, save_quick_keys, gct_rate
 
@@ -814,23 +816,38 @@ class SupervisorWindow(BaseWindow):
         lay = QVBoxLayout(w); lay.setContentsMargins(8,8,8,8); lay.setSpacing(8)
         sr = QHBoxLayout(); sr.setSpacing(8)
         self.tx_search = QLineEdit()
-        self.tx_search.setPlaceholderText("🔍  Receipt #, cashier or date (YYYY-MM-DD)…")
+        self.tx_search.setPlaceholderText("🔍  Receipt # or cashier…")
+        self.tx_search.setClearButtonEnabled(True)
+        # the list follows the typing, a moment after it stops
+        self._tx_typing = QTimer(self)
+        self._tx_typing.setSingleShot(True); self._tx_typing.setInterval(300)
+        self._tx_typing.timeout.connect(self._tx_search_fn)
+        self.tx_search.textChanged.connect(lambda _: self._tx_typing.start())
         self.tx_search.setFixedHeight(32); self.tx_search.setStyleSheet(self._input_style())
         self.tx_search.returnPressed.connect(self._tx_search_fn)
-        self.tx_status_filter = QComboBox()
-        self.tx_status_filter.addItems(["All Statuses","Completed","Voided","Refunded"])
-        self.tx_status_filter.setFixedHeight(32); self.tx_status_filter.setFixedWidth(130)
-        self.tx_status_filter.setStyleSheet(self._combo_style())
-        search_btn = QPushButton("Search"); search_btn.setFixedHeight(32)
-        search_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        search_btn.setStyleSheet(self._accent_btn()); search_btn.clicked.connect(self._tx_search_fn)
+        self.tx_status_buttons = QButtonGroup(self)
+        filters = QHBoxLayout(); filters.setSpacing(6)
+        for i, name in enumerate(["All", "Completed", "Voided", "Refunded"]):
+            b = QPushButton(name); b.setCheckable(True); b.setChecked(i == 0)
+            b.setFixedHeight(32); b.setMinimumWidth(96)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                "QPushButton{background:white;color:#0D0D0D;border:1px solid #C5C3B8;"
+                "border-radius:8px;padding:0 10px;}"
+                "QPushButton:checked{background:#FBEEDB;border:1px solid #EF9F27;font-weight:700;}")
+            self.tx_status_buttons.addButton(b, i)
+            filters.addWidget(b)
+        self.tx_status_buttons.idClicked.connect(lambda _: self._tx_search_fn())
+        self.tx_dates = DateFilterButton(days_with_sales)
+        self.tx_dates.changed.connect(self._tx_search_fn)
+        filters.addStretch(); filters.addWidget(self.tx_dates)
         refresh_btn = self._outline_btn("↻  Refresh"); refresh_btn.clicked.connect(self._tx_search_fn)
         self.tx_reprint_btn = self._outline_btn("🖨  Reprint")
         self.tx_reprint_btn.setEnabled(False); self.tx_reprint_btn.clicked.connect(self._tx_reprint)
         sr.addWidget(self.tx_search, stretch=1)
-        sr.addWidget(self.tx_status_filter); sr.addWidget(search_btn)
         sr.addWidget(refresh_btn); sr.addWidget(self.tx_reprint_btn)
         lay.addLayout(sr)
+        lay.addLayout(filters)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setStyleSheet(f"QSplitter::handle{{background:{BORDER};width:1px;}}")
         left = QFrame(); left.setStyleSheet(f"background:{WHITE};border-radius:8px;border:1px solid {BORDER};")
@@ -901,15 +918,22 @@ class SupervisorWindow(BaseWindow):
     def _tx_load(self, search="", status_filter=""):
         self._tx_pg_search = search
         self._tx_pg_status = status_filter
-        sf = status_filter.lower() if status_filter and status_filter != "All Statuses" else None
-        total = count_receipts(search=search, status=sf)
+        date_from, date_to = self.tx_dates.range()
+        wanted = search.lower()
+        matching = [u["id"] for u in get_users()
+                    if wanted and wanted in u["full_name"].lower()]
+        choose = dict(search=search, status=status_filter or None,
+                      date_from=date_from, date_to=date_to,
+                      cashier_ids=matching, refunds_apart=True)
+        total = count_receipts(**choose)
         pages = max(1, (total + self._tx_pg_per_page - 1) // self._tx_pg_per_page)
         self._tx_pg_page = min(self._tx_pg_page, pages - 1)
         receipts = get_receipts(
-            search=search, status=sf,
+            **choose,
             limit=self._tx_pg_per_page,
             offset=self._tx_pg_page * self._tx_pg_per_page
         )
+        part = part_refunded_ids([r["id"] for r in receipts if r["status"] == "completed"])
         self.tx_table.setRowCount(0)
         R = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
         C = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter
@@ -927,8 +951,9 @@ class SupervisorWindow(BaseWindow):
             self.tx_table.setItem(i, 3, QTableWidgetItem(dt[11:19]))
             tot = QTableWidgetItem(f"{format_currency(r['total'])}"); tot.setForeground(QColor(AMBER_TEXT_ON_LIGHT)); tot.setTextAlignment(R)
             self.tx_table.setItem(i, 4, tot)
-            sc = sc_map.get(r["status"], MUTED)
-            stat = QTableWidgetItem(r["status"].capitalize()); stat.setForeground(QColor(sc)); stat.setTextAlignment(C)
+            shown = "Part refunded" if r["id"] in part else r["status"].capitalize()
+            sc = sc_map["refunded"] if r["id"] in part else sc_map.get(r["status"], MUTED)
+            stat = QTableWidgetItem(shown); stat.setForeground(QColor(sc)); stat.setTextAlignment(C)
             self.tx_table.setItem(i, 5, stat)
         self._tx_pg_label.setText(f"Page {self._tx_pg_page + 1} of {pages}  ({total} transactions)")
         self._tx_pg_prev.setEnabled(self._tx_pg_page > 0)
@@ -945,7 +970,9 @@ class SupervisorWindow(BaseWindow):
 
     def _tx_search_fn(self):
         self._tx_pg_page = 0
-        self._tx_load(search=self.tx_search.text().strip(), status_filter=self.tx_status_filter.currentText())
+        self._tx_typing.stop()
+        status = ["", "completed", "voided", "refunded"][max(0, self.tx_status_buttons.checkedId())]
+        self._tx_load(search=self.tx_search.text().strip(), status_filter=status)
 
     def _tx_on_row_selected_by_item(self, clicked_item):
         """Called when user clicks any cell — route to main handler."""
@@ -1072,7 +1099,7 @@ class SupervisorWindow(BaseWindow):
         mode_lbl.setStyleSheet(f"color:{LABEL_TEXT};font-size:12px;border:none;")
         mode_row.addWidget(mode_lbl)
         self.vr_refund_mode = QComboBox()
-        self.vr_refund_mode.addItems(["Full Void / Refund", "Partial Refund"])
+        self.vr_refund_mode.addItems(["Choose items", "Full refund"])
         self.vr_refund_mode.setFixedHeight(30); self.vr_refund_mode.setStyleSheet(self._combo_style())
         self.vr_refund_mode.currentIndexChanged.connect(self._vr_on_mode_changed)
         mode_row.addWidget(self.vr_refund_mode, stretch=1)
@@ -1198,7 +1225,10 @@ class SupervisorWindow(BaseWindow):
         u = get_user_by_id(receipt["user_id"]); cname = u["full_name"] if u else "—"
         self.vr_receipt_title.setText(f"Receipt {receipt['receipt_number']}")
         self.vr_receipt_meta.setText(f"Cashier: {cname}\nDate: {str(receipt['created_at'])[:16]}\nStatus: {receipt['status'].capitalize()}")
-        is_partial = self.vr_refund_mode.currentIndex()==1
+        self.vr_refund_mode.blockSignals(True)
+        self.vr_refund_mode.setCurrentIndex(0)
+        self.vr_refund_mode.blockSignals(False)
+        is_partial = True
         self.vr_items_table.setRowCount(len(self._vr_items_data))
         R = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
         from core.db_checkout import get_remaining_refundable_qty
@@ -1210,7 +1240,7 @@ class SupervisorWindow(BaseWindow):
             self.vr_items_table.setItem(r, 1, sold)
 
             # a sold quantity can be a decimal (3.5 kg), so a refund quantity can be too
-            qty_spin = QtySpinBox(minimum=0, maximum=remaining, value=remaining)   # default: everything left
+            qty_spin = QtySpinBox(minimum=0, maximum=remaining, value=0)   # nothing picked until asked for
             qty_spin.setEnabled(is_partial and remaining > 0)
             # Explicit fixed height, comfortably inside the 38px row height
             # set above. Left unset, a QSpinBox's natural sizeHint (which
@@ -1231,18 +1261,18 @@ class SupervisorWindow(BaseWindow):
         self.vr_totals.setText(f"Subtotal: {format_currency(receipt['subtotal'])}  |  GCT: {format_currency(receipt['gct_amount'])}  |  <b>Total: {format_currency(receipt['total'])}</b>")
         self.vr_totals.setTextFormat(Qt.TextFormat.RichText)
         self.vr_status_banner.setVisible(False); self.vr_reason.clear(); self._vr_update_buttons()
+        self._vr_update_selected_amount()
 
     def _vr_on_mode_changed(self):
-        is_partial = self.vr_refund_mode.currentIndex()==1
+        is_partial = self.vr_refund_mode.currentIndex()==0
         from core.db_checkout import get_remaining_refundable_qty
         for r, it in enumerate(self._vr_items_data):
             spin = self.vr_items_table.cellWidget(r, 2)
             if not spin: continue
             remaining = get_remaining_refundable_qty(it["id"])
             spin.setEnabled(is_partial and remaining > 0)
-            if not is_partial:
-                # Full refund — always request everything remaining on every line
-                spin.setValue(remaining)
+            # Full refund asks for everything left; going back to choosing starts from nothing
+            spin.setValue(0 if is_partial else remaining)
         self._vr_update_selected_amount()
 
     def _vr_update_selected_amount(self):
@@ -1304,7 +1334,7 @@ class SupervisorWindow(BaseWindow):
     def _vr_do_refund(self):
         reason = self.vr_reason.text().strip()
         if not reason: QMessageBox.warning(self, "Reason Required", "Please enter a reason."); return
-        is_partial = self.vr_refund_mode.currentIndex()==1
+        is_partial = self.vr_refund_mode.currentIndex()==0
         items = []
         amount = 0.0
         for r, it in enumerate(self._vr_items_data):
